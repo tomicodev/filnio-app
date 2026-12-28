@@ -1,0 +1,62 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "local.filehub.android"
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "app.filnio.android"
+        minSdk 26
+        targetSdk 36
+        versionCode 37
+        versionName "0.3.31"
+        testInstrumentationRunner "local.filehub.android.FilnioTestRunner"
+    }
+
+    def releaseStore = System.getenv("FILNIO_ANDROID_KEYSTORE")
+    if (releaseStore) {
+        signingConfigs {
+            distribution {
+                storeFile file(releaseStore)
+                storePassword providers.environmentVariable("FILNIO_ANDROID_STORE_PASSWORD").get()
+                keyAlias providers.environmentVariable("FILNIO_ANDROID_KEY_ALIAS").get()
+                keyPassword providers.environmentVariable("FILNIO_ANDROID_KEY_PASSWORD").get()
+            }
+        }
+        buildTypes.release.signingConfig = signingConfigs.distribution
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    packaging {
+        resources {
+            excludes += ["META-INF/versions/*/OSGI-INF/MANIFEST.MF"]
+        }
+    }
+}
+
+dependencies {
+    constraints {
+        implementation("org.bouncycastle:bcprov-jdk18on:1.87") {
+            because "jcifs-ng requests 1.76, which has published security advisories"
+        }
+    }
+    testImplementation "junit:junit:4.13.2"
+    implementation "com.github.mwiede:jsch:0.2.20"
+    implementation "androidx.core:core:1.15.0"
+    implementation "androidx.exifinterface:exifinterface:1.4.2"
+    implementation "androidx.recyclerview:recyclerview:1.4.0"
+    implementation "androidx.media3:media3-exoplayer:1.9.4"
+    implementation "androidx.media3:media3-ui:1.9.4"
+    implementation "androidx.media3:media3-session:1.9.4"
+    implementation "androidx.security:security-crypto:1.1.0"
+    implementation "commons-net:commons-net:3.11.1"
+    implementation "eu.agno3.jcifs:jcifs-ng:2.1.10"
+    implementation "com.google.android.filament:filament-android:1.74.0"
+    implementation "com.google.android.filament:gltfio-android:1.74.0"
+    implementation "com.google.android.filament:filament-utils-android:1.74.0"
+}

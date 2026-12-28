@@ -1,0 +1,15 @@
+Copyright (C) 2000  "Michael B. Allen" <jcifs at samba dot org>
+Copyright (C) 2002  "Michael B. Allen" <jcifs at samba dot org>
+Copyright (C) 2003  "Michael B. Allen" <jcifs at samba dot org>
+Copyright (C) 2003 "Eric Glass" <jcifs at samba dot org>
+Copyright (C) 2004  "Michael B. Allen" <jcifs at samba dot org>
+Copyright (C) 2005  "Michael B. Allen" <jcifs at samba dot org>
+Copyright (C) 2006  "Michael B. Allen" <jcifs at samba dot org>
+Copyright (C) 2007  "Michael B. Allen" <jcifs at samba dot org>
+Copyright (C) 2008  "Michael B. Allen" <jcifs at samba dot org>
+Copyright (C) 2009  "Michael B. Allen" <jcifs at samba dot org>
+Copyright (c) 2003 Michael B. Allen <mballen@erols.com>
+© 2016 AgNO3 Gmbh & Co. KG
+© 2017 AgNO3 Gmbh & Co. KG
+© 2017 Matthias Bläsing <mblaesing@doppel-helix.eu>
+© 2019 AgNO3 Gmbh & Co. KG

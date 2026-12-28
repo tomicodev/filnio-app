@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Legacy filehub preferences can contain connection credentials before migration. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="filehub_secure_connections.xml" />
+    <exclude domain="sharedpref" path="filehub.xml" />
+    <exclude domain="sharedpref" path="sftp-host-keys.xml" />
+    <exclude domain="file" path="remote-directory-snapshots" />
+    <exclude domain="file" path="persistent-pixel-thumbnails" />
+</full-backup-content>

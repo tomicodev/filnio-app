@@ -1,0 +1,12 @@
+# Unified patch context intentionally begins with a space followed by source tabs.
+storage-engine/*.patch -whitespace eol=lf
+
+# Preserve the original whitespace in imported license texts.
+android/app/src/main/assets/licenses/Android-notices.txt -whitespace text eol=lf
+android/tools/licenses/slf4j-api-1.7.36.txt -whitespace text eol=lf
+
+# macOS release scripts need Unix line endings after a Windows checkout.
+desktop/scripts/*.sh text eol=lf
+
+# Keep upstream license bytes identical in the packaged APK.
+android/app/src/main/assets/licenses/Filament*.txt -text -whitespace

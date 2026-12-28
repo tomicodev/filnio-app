@@ -1,0 +1,1710 @@
+diff --git a/backend/filnio/filnio.go b/backend/filnio/filnio.go
+new file mode 100644
+index 0000000..8765310
+--- /dev/null
++++ b/backend/filnio/filnio.go
+@@ -0,0 +1,493 @@
++// Package filnio preserves observed directory metadata for offline VFS reads.
++// File bytes and pending writes remain owned by the standard VFS cache.
++package filnio
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path"
++	"path/filepath"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/rclone/rclone/backend/overview"
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config"
++	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/fspath"
++	"github.com/rclone/rclone/fs/hash"
++)
++
++var errOffline = errors.New("NAS is offline; only previously downloaded data is available")
++
++type record struct {
++	Name      string
++	Size      int64
++	Time      time.Time
++	Directory bool
++}
++type listing struct {
++	Version int
++	Path    string
++	Entries []record
++}
++
++// Fs is a lazy remote with durable observed metadata and guarded writes.
++type Fs struct {
++	name, root, remote, store string
++	features                  *fs.Features
++	mu                        sync.Mutex
++	ioMu                      sync.Mutex
++	upstream                  fs.Fs
++	connect                   func(context.Context) (fs.Fs, error)
++	retry                     time.Time
++	status                    string
++}
++
++func init() {
++	fs.Register(&fs.RegInfo{Name: "filnio", Description: "FILNIO offline metadata and VFS cache", NewFs: NewFs, Overview: &overview.BackendConfig{},
++		Options: []fs.Option{{Name: "remote", Help: "Underlying remote; existing file contents remain there.", Required: true}}})
++}
++
++// NewFs does not require connectivity; uncached paths still fail while offline.
++func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
++	remote, _ := m.Get("remote")
++	if remote == "" || strings.HasPrefix(remote, name+":") {
++		return nil, errors.New("invalid underlying remote")
++	}
++	id := fmt.Sprintf("%x", sha256.Sum256([]byte(name+"\x00"+remote+"\x00"+root)))
++	f := &Fs{name: name, root: root, remote: remote, store: filepath.Join(config.GetCacheDir(), "filnio-metadata", id), status: "unknown"}
++	f.features = (&fs.Features{CanHaveEmptyDirectories: true, SlowHash: true}).Fill(ctx, f)
++	f.connect = func(ctx context.Context) (fs.Fs, error) { return fs.NewFs(ctx, fspath.JoinRootPath(remote, root)) }
++	return f, nil
++}
++
++func (f *Fs) Name() string             { return f.name }
++func (f *Fs) Root() string             { return f.root }
++func (f *Fs) String() string           { return "FILNIO " + f.name + ":" + f.root }
++func (f *Fs) Features() *fs.Features   { return f.features }
++func (f *Fs) Hashes() hash.Set         { return hash.NewHashSet() }
++func (f *Fs) Precision() time.Duration { return time.Second }
++
++// FilnioConnectionStatus reports observed connectivity, not a polling promise.
++func (f *Fs) FilnioConnectionStatus() string { f.mu.Lock(); defer f.mu.Unlock(); return f.status }
++func (f *Fs) result(err error) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if err == nil || errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
++		f.status = "online"
++		f.retry = time.Time{}
++	} else {
++		f.status = "offline"
++		f.retry = time.Now().Add(5 * time.Second)
++	}
++}
++func (f *Fs) get(ctx context.Context) (fs.Fs, error) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if time.Now().Before(f.retry) {
++		return nil, errOffline
++	}
++	if f.upstream != nil {
++		return f.upstream, nil
++	}
++	u, err := f.connect(ctx)
++	if err != nil {
++		f.status = "offline"
++		f.retry = time.Now().Add(5 * time.Second)
++		return nil, errOffline
++	}
++	f.upstream = u
++	return u, nil
++}
++
++func valid(p string) bool {
++	return p == "" || (path.Clean(p) == p && p != ".." && !strings.HasPrefix(p, "../") && !path.IsAbs(p) && !strings.ContainsAny(p, "\\:\x00"))
++}
++func (f *Fs) file(dir string) string {
++	return filepath.Join(f.store, fmt.Sprintf("%x.json", sha256.Sum256([]byte(dir))))
++}
++func (f *Fs) load(dir string) (listing, error) {
++	var l listing
++	b, err := os.ReadFile(f.file(dir))
++	if err != nil {
++		return l, err
++	}
++	if err = json.Unmarshal(b, &l); err != nil {
++		return l, err
++	}
++	if l.Version != 1 || l.Path != dir {
++		return l, errors.New("invalid directory metadata")
++	}
++	for _, r := range l.Entries {
++		if !valid(r.Name) || r.Name == "" || parent(r.Name) != dir || r.Size < 0 {
++			return l, errors.New("invalid entry metadata")
++		}
++	}
++	return l, nil
++}
++func parent(name string) string {
++	p := path.Dir(name)
++	if p == "." {
++		return ""
++	}
++	return p
++}
++func (f *Fs) save(l listing) error {
++	if err := os.MkdirAll(f.store, 0700); err != nil {
++		return err
++	}
++	tmp, err := os.CreateTemp(f.store, ".directory-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(tmp.Name())
++	err = json.NewEncoder(tmp).Encode(l)
++	if err == nil {
++		err = tmp.Sync()
++	}
++	closeErr := tmp.Close()
++	if err != nil {
++		return err
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	return os.Rename(tmp.Name(), f.file(l.Path))
++}
++func makeRecord(ctx context.Context, e fs.DirEntry) record {
++	_, d := e.(fs.Directory)
++	size := e.Size()
++	if size < 0 {
++		size = 0
++	}
++	return record{e.Remote(), size, e.ModTime(ctx), d}
++}
++func (f *Fs) entry(r record) fs.DirEntry {
++	if r.Directory {
++		return fs.NewDir(r.Name, r.Time)
++	}
++	return &Object{f: f, r: r}
++}
++func (f *Fs) remember(ctx context.Context, o fs.Object) error {
++	f.ioMu.Lock()
++	defer f.ioMu.Unlock()
++	dir := parent(o.Remote())
++	l, err := f.load(dir)
++	// A single object does not establish a complete directory listing.
++	if os.IsNotExist(err) {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	r := makeRecord(ctx, o)
++	found := false
++	for i := range l.Entries {
++		if l.Entries[i].Name == r.Name {
++			l.Entries[i] = r
++			found = true
++		}
++	}
++	if !found {
++		l.Entries = append(l.Entries, r)
++	}
++	return f.save(l)
++}
++func (f *Fs) cached(name string) (record, error) {
++	l, err := f.load(parent(name))
++	if err != nil {
++		return record{}, err
++	}
++	for _, r := range l.Entries {
++		if r.Name == name && !r.Directory {
++			return r, nil
++		}
++	}
++	return record{}, fs.ErrorObjectNotFound
++}
++
++// List falls back only to a previously successful complete listing of this path.
++func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
++	if !valid(dir) {
++		return nil, errors.New("invalid directory")
++	}
++	u, err := f.get(ctx)
++	var entries fs.DirEntries
++	if err == nil {
++		entries, err = u.List(ctx, dir)
++		f.result(err)
++	}
++	if errors.Is(err, fs.ErrorDirNotFound) {
++		f.ioMu.Lock()
++		_ = os.Remove(f.file(dir))
++		f.ioMu.Unlock()
++		return nil, err
++	}
++	if err == nil {
++		l := listing{Version: 1, Path: dir, Entries: []record{}}
++		for _, e := range entries {
++			if !valid(e.Remote()) || parent(e.Remote()) != dir {
++				return nil, errors.New("invalid remote directory entry")
++			}
++			l.Entries = append(l.Entries, makeRecord(ctx, e))
++		}
++		f.ioMu.Lock()
++		saveErr := f.save(l)
++		f.ioMu.Unlock()
++		if saveErr != nil {
++			return nil, saveErr
++		}
++		out := make(fs.DirEntries, 0, len(l.Entries))
++		for _, r := range l.Entries {
++			out = append(out, f.entry(r))
++		}
++		return out, nil
++	}
++	l, readErr := f.load(dir)
++	if readErr != nil {
++		return nil, err
++	}
++	entries = make(fs.DirEntries, 0, len(l.Entries))
++	for _, r := range l.Entries {
++		entries = append(entries, f.entry(r))
++	}
++	return entries, nil
++}
++func (f *Fs) NewObject(ctx context.Context, name string) (fs.Object, error) {
++	if !valid(name) || name == "" {
++		return nil, fs.ErrorObjectNotFound
++	}
++	u, err := f.get(ctx)
++	if err == nil {
++		var o fs.Object
++		o, err = u.NewObject(ctx, name)
++		f.result(err)
++		if err == nil {
++			return &Object{f: f, r: makeRecord(ctx, o)}, nil
++		}
++	}
++	if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorIsDir) {
++		return nil, err
++	}
++	r, e := f.cached(name)
++	if e != nil {
++		return nil, err
++	}
++	return &Object{f: f, r: r}, nil
++}
++func same(r record, o fs.Object) bool {
++	return r.Size == o.Size() && r.Time.Equal(o.ModTime(context.Background()))
++}
++func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
++	u, err := f.get(ctx)
++	if err != nil {
++		return nil, err
++	}
++	current, err := u.NewObject(ctx, src.Remote())
++	if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
++		f.result(err)
++		return nil, err
++	}
++	previous, e := f.cached(src.Remote())
++	if current != nil && (e != nil || !same(previous, current)) {
++		return nil, errors.New("NAS conflict: remote file changed; local changes retained")
++	}
++	o, err := u.Put(ctx, in, src, options...)
++	f.result(err)
++	if err != nil {
++		return nil, err
++	}
++	if err = f.remember(ctx, o); err != nil {
++		return nil, err
++	}
++	return &Object{f: f, r: makeRecord(ctx, o)}, nil
++}
++func (f *Fs) Mkdir(ctx context.Context, dir string) error {
++	u, e := f.get(ctx)
++	if e != nil {
++		return e
++	}
++	e = u.Mkdir(ctx, dir)
++	f.result(e)
++	return e
++}
++func (f *Fs) Rmdir(ctx context.Context, dir string) error {
++	u, e := f.get(ctx)
++	if e != nil {
++		return e
++	}
++	e = u.Rmdir(ctx, dir)
++	f.result(e)
++	if e == nil {
++		f.invalidate(dir)
++		f.invalidate(parent(dir))
++	}
++	return e
++}
++func (f *Fs) invalidate(dir string) { f.ioMu.Lock(); defer f.ioMu.Unlock(); _ = os.Remove(f.file(dir)) }
++
++func (f *Fs) forgetEntry(name string) error {
++	f.ioMu.Lock()
++	defer f.ioMu.Unlock()
++	l, e := f.load(parent(name))
++	if os.IsNotExist(e) {
++		return nil
++	}
++	if e != nil {
++		return e
++	}
++	kept := l.Entries[:0]
++	for _, r := range l.Entries {
++		if r.Name != name {
++			kept = append(kept, r)
++		}
++	}
++	l.Entries = kept
++	return f.save(l)
++}
++
++// Move performs a server-side move only while the source is still unchanged.
++func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
++	o, ok := src.(*Object)
++	if !ok || o.f != f {
++		return nil, fs.ErrorCantMove
++	}
++	u, e := f.get(ctx)
++	if e != nil {
++		return nil, e
++	}
++	if u.Features().Move == nil {
++		return nil, fs.ErrorCantMove
++	}
++	real, e := o.current(ctx)
++	if e != nil {
++		return nil, e
++	}
++	moved, e := u.Features().Move(ctx, real, remote)
++	f.result(e)
++	if e != nil {
++		return nil, e
++	}
++	if e = f.forgetEntry(o.Remote()); e != nil {
++		return nil, e
++	}
++	if e = f.remember(ctx, moved); e != nil {
++		return nil, e
++	}
++	return &Object{f: f, r: makeRecord(ctx, moved)}, nil
++}
++
++// DirMove delegates online directory renames and invalidates old metadata paths.
++func (f *Fs) DirMove(ctx context.Context, src fs.Fs, source, dest string) error {
++	if src != f {
++		return fs.ErrorCantDirMove
++	}
++	u, e := f.get(ctx)
++	if e != nil {
++		return e
++	}
++	if u.Features().DirMove == nil {
++		return fs.ErrorCantDirMove
++	}
++	e = u.Features().DirMove(ctx, u, source, dest)
++	f.result(e)
++	if e != nil {
++		return e
++	}
++	f.ioMu.Lock()
++	files, _ := filepath.Glob(filepath.Join(f.store, "*.json"))
++	for _, file := range files {
++		var l listing
++		b, err := os.ReadFile(file)
++		if err == nil && json.Unmarshal(b, &l) == nil && (l.Path == source || strings.HasPrefix(l.Path, source+"/")) {
++			_ = os.Remove(file)
++		}
++	}
++	f.ioMu.Unlock()
++	f.invalidate(parent(source))
++	f.invalidate(parent(dest))
++	return nil
++}
++
++// Object represents the last observed remote identity; file bytes are not synthesized.
++type Object struct {
++	f *Fs
++	r record
++}
++
++func (o *Object) Fs() fs.Info                                     { return o.f }
++func (o *Object) Remote() string                                  { return o.r.Name }
++func (o *Object) String() string                                  { return o.r.Name }
++func (o *Object) Size() int64                                     { return o.r.Size }
++func (o *Object) ModTime(context.Context) time.Time               { return o.r.Time }
++func (o *Object) Storable() bool                                  { return true }
++func (o *Object) Hash(context.Context, hash.Type) (string, error) { return "", nil }
++func (o *Object) current(ctx context.Context) (fs.Object, error) {
++	u, e := o.f.get(ctx)
++	if e != nil {
++		return nil, e
++	}
++	real, e := u.NewObject(ctx, o.r.Name)
++	o.f.result(e)
++	if e != nil {
++		return nil, e
++	}
++	if !same(o.r, real) {
++		return nil, errors.New("NAS conflict: file changed since it was opened; local copy retained")
++	}
++	return real, nil
++}
++func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
++	real, e := o.current(ctx)
++	if e != nil {
++		return nil, e
++	}
++	r, e := real.Open(ctx, options...)
++	o.f.result(e)
++	return r, e
++}
++func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
++	real, e := o.current(ctx)
++	if e != nil {
++		return e
++	}
++	e = real.Update(ctx, in, src, options...)
++	o.f.result(e)
++	if e != nil {
++		return e
++	}
++	o.r = makeRecord(ctx, real)
++	return o.f.remember(ctx, real)
++}
++func (o *Object) Remove(ctx context.Context) error {
++	real, e := o.current(ctx)
++	if e != nil {
++		return e
++	}
++	e = real.Remove(ctx)
++	o.f.result(e)
++	if e == nil {
++		e = o.f.forgetEntry(o.r.Name)
++	}
++	return e
++}
++func (o *Object) SetModTime(ctx context.Context, t time.Time) error {
++	real, e := o.current(ctx)
++	if e != nil {
++		return e
++	}
++	e = real.SetModTime(ctx, t)
++	o.f.result(e)
++	if e != nil {
++		return e
++	}
++	o.r = makeRecord(ctx, real)
++	return o.f.remember(ctx, real)
++}
+diff --git a/backend/filnio/filnio_test.go b/backend/filnio/filnio_test.go
+new file mode 100644
+index 0000000..60cdfbd
+--- /dev/null
++++ b/backend/filnio/filnio_test.go
+@@ -0,0 +1,84 @@
++package filnio
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/backend/local"
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/object"
++	"github.com/stretchr/testify/require"
++)
++
++type unavailable struct{ fs.Fs }
++
++func (u unavailable) List(context.Context, string) (fs.DirEntries, error) {
++	return nil, errors.New("network disconnected")
++}
++func (u unavailable) NewObject(context.Context, string) (fs.Object, error) {
++	return nil, errors.New("network disconnected")
++}
++
++func TestDurableMetadataAndConflict(t *testing.T) {
++	ctx := context.Background()
++	root := t.TempDir()
++	store := t.TempDir()
++	require.NoError(t, os.Mkdir(filepath.Join(root, "日本語"), 0700))
++	require.NoError(t, os.WriteFile(filepath.Join(root, "日本語", "sample.txt"), []byte("original"), 0600))
++	backing, err := local.NewFs(ctx, "origin", root, configmap.Simple{})
++	require.NoError(t, err)
++	newWrapper := func() *Fs {
++		ff, e := NewFs(ctx, "test", root, configmap.Simple{"remote": "unused:"})
++		require.NoError(t, e)
++		f := ff.(*Fs)
++		f.store = store
++		f.connect = func(context.Context) (fs.Fs, error) { return backing, nil }
++		return f
++	}
++	f := newWrapper()
++	entries, err := f.List(ctx, "")
++	require.NoError(t, err)
++	require.Len(t, entries, 1)
++	entries, err = f.List(ctx, "日本語")
++	require.NoError(t, err)
++	require.Len(t, entries, 1)
++	saved := entries[0].(fs.Object)
++	f = newWrapper()
++	f.connect = func(context.Context) (fs.Fs, error) { return nil, errOffline }
++	entries, err = f.List(ctx, "日本語")
++	require.NoError(t, err)
++	require.Equal(t, int64(8), entries[0].Size())
++	_, err = f.List(ctx, "never-observed")
++	require.Error(t, err)
++	offlineObject, err := f.NewObject(ctx, "日本語/sample.txt")
++	require.NoError(t, err)
++	_, err = offlineObject.Open(ctx)
++	require.Error(t, err) // No invented zero-filled bytes.
++	require.Equal(t, "offline", f.FilnioConnectionStatus())
++	f.mu.Lock()
++	f.retry = time.Time{}
++	f.connect = func(context.Context) (fs.Fs, error) { return backing, nil }
++	f.mu.Unlock()
++	_, err = f.List(ctx, "")
++	require.NoError(t, err)
++	require.Equal(t, "online", f.FilnioConnectionStatus())
++	require.NoError(t, os.WriteFile(filepath.Join(root, "日本語", "sample.txt"), []byte("other device edited this"), 0600))
++	src := object.NewStaticObjectInfo("日本語/sample.txt", time.Now(), 5, true, nil, backing)
++	require.ErrorContains(t, saved.Update(ctx, strings.NewReader("local"), src), "conflict")
++	bytes, err := os.ReadFile(filepath.Join(root, "日本語", "sample.txt"))
++	require.NoError(t, err)
++	require.Equal(t, "other device edited this", string(bytes))
++	// An online authoritative deletion must not resurrect a stale directory.
++	require.NoError(t, os.RemoveAll(filepath.Join(root, "日本語")))
++	_, err = f.List(ctx, "日本語")
++	require.ErrorIs(t, err, fs.ErrorDirNotFound)
++	f.upstream = unavailable{backing}
++	_, err = f.List(ctx, "日本語")
++	require.Error(t, err)
++}
+diff --git a/backend/filnio/vfs_test.go b/backend/filnio/vfs_test.go
+new file mode 100644
+index 0000000..fb21ae6
+--- /dev/null
++++ b/backend/filnio/vfs_test.go
+@@ -0,0 +1,132 @@
++package filnio
++
++import (
++	"context"
++	"io"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/backend/local"
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config"
++	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/rc"
++	"github.com/rclone/rclone/vfs"
++	"github.com/rclone/rclone/vfs/vfscommon"
++	"github.com/stretchr/testify/require"
++)
++
++func TestVFSOfflineRestartAndFolderPolicy(t *testing.T) {
++	ctx := context.Background()
++	root := t.TempDir()
++	cache := t.TempDir()
++	prior := config.GetCacheDir()
++	require.NoError(t, config.SetCacheDir(cache))
++	defer config.SetCacheDir(prior)
++	require.NoError(t, os.MkdirAll(filepath.Join(root, "folder", "nested"), 0700))
++	require.NoError(t, os.WriteFile(filepath.Join(root, "folder", "a.txt"), []byte("original"), 0600))
++	require.NoError(t, os.WriteFile(filepath.Join(root, "folder", "nested", "b.txt"), []byte("second"), 0600))
++	backing, e := local.NewFs(ctx, "origin", root, configmap.Simple{})
++	require.NoError(t, e)
++	newWrapper := func(offline bool) *Fs {
++		ff, err := NewFs(ctx, "test-offline", "/remote", configmap.Simple{"remote": "unused:"})
++		require.NoError(t, err)
++		f := ff.(*Fs)
++		f.connect = func(context.Context) (fs.Fs, error) {
++			if offline {
++				return nil, errOffline
++			}
++			return backing, nil
++		}
++		return f
++	}
++	opt := vfscommon.Opt
++	opt.CacheMode = vfscommon.CacheModeFull
++	opt.CacheMaxSize = 1024
++	opt.CacheMinFreeSpace = 0
++	opt.WriteBack = fs.Duration(100 * time.Millisecond)
++	opt.DirCacheTime = fs.Duration(time.Millisecond)
++	opt.CachePollInterval = fs.Duration(time.Hour)
++	opt.FastFingerprint = true
++	f := newWrapper(false)
++	v := vfs.New(ctx, f, &opt)
++	call := func(action, name string) error {
++		_, err := rc.Calls.Get("filnio/"+action).Fn(ctx, rc.Params{"fs": fs.ConfigString(f), "name": name})
++		return err
++	}
++	require.NoError(t, call("pin-folder", "folder"))
++	for _, p := range []string{"folder/a.txt", "folder/nested/b.txt"} {
++		_, err := v.ReadFile(p)
++		require.NoError(t, err)
++	}
++	require.NoError(t, call("pin", "folder/a.txt")) // Independent file retention survives folder removal.
++	require.NoError(t, call("unpin-folder", "folder"))
++	status, e := rc.Calls.Get("filnio/status").Fn(ctx, rc.Params{"fs": fs.ConfigString(f)})
++	require.NoError(t, e)
++	require.Empty(t, status["folders"])
++	require.Error(t, call("evict", "folder/a.txt"))
++	require.NoError(t, call("pin-folder", "folder"))
++	// No partial acceptance on an over-budget folder request.
++	require.NoError(t, os.Mkdir(filepath.Join(root, "too-large"), 0700))
++	require.NoError(t, os.WriteFile(filepath.Join(root, "too-large", "big"), make([]byte, 2048), 0600))
++	require.ErrorContains(t, call("pin-folder", "too-large"), "budget")
++	v.Shutdown()
++	f = newWrapper(true)
++	v = vfs.New(ctx, f, &opt)
++	got, e := v.ReadFile("folder/a.txt")
++	require.NoError(t, e)
++	require.Equal(t, "original", string(got))
++	got, e = v.ReadFile("folder/nested/b.txt")
++	require.NoError(t, e)
++	require.Equal(t, "second", string(got))
++	// Offline edits of a complete file survive a cold restart with their new length.
++	require.NoError(t, v.WriteFile("folder/a.txt", []byte("offline change with a different size"), 0600))
++	time.Sleep(200 * time.Millisecond)
++	v.Shutdown()
++	f = newWrapper(true)
++	v = vfs.New(ctx, f, &opt)
++	got, e = v.ReadFile("folder/a.txt")
++	require.NoError(t, e)
++	require.Equal(t, "offline change with a different size", string(got))
++	// Reconnect and upload without discarding the retained local edit.
++	f.mu.Lock()
++	f.connect = func(context.Context) (fs.Fs, error) { return backing, nil }
++	f.retry = time.Time{}
++	f.mu.Unlock()
++	require.Eventually(t, func() bool {
++		b, _ := os.ReadFile(filepath.Join(root, "folder", "a.txt"))
++		return string(b) == "offline change with a different size"
++	}, 8*time.Second, 100*time.Millisecond)
++	// A stream read still has the whole file, rather than only the downloaded prefix.
++	h, e := v.OpenFile("folder/a.txt", os.O_RDONLY, 0)
++	require.NoError(t, e)
++	b, e := io.ReadAll(h)
++	require.NoError(t, e)
++	require.NoError(t, h.Close())
++	require.Equal(t, got, b)
++	// A new offline file must not replace a same-name file created elsewhere,
++	// even if a later directory refresh has already observed that remote file.
++	f.mu.Lock()
++	f.upstream = unavailable{backing}
++	f.retry = time.Time{}
++	f.mu.Unlock()
++	_, _ = f.List(ctx, "folder")
++	require.NoError(t, v.WriteFile("folder/new.txt", []byte("unsent local work"), 0600))
++	require.NoError(t, os.WriteFile(filepath.Join(root, "folder", "new.txt"), []byte("other device work"), 0600))
++	f.mu.Lock()
++	f.upstream = backing
++	f.retry = time.Time{}
++	f.mu.Unlock()
++	_, e = f.List(ctx, "folder")
++	require.NoError(t, e)
++	time.Sleep(600 * time.Millisecond)
++	remoteBytes, e := os.ReadFile(filepath.Join(root, "folder", "new.txt"))
++	require.NoError(t, e)
++	require.Equal(t, "other device work", string(remoteBytes))
++	localBytes, e := v.ReadFile("folder/new.txt")
++	require.NoError(t, e)
++	require.Equal(t, "unsent local work", string(localBytes))
++	v.Shutdown()
++}
+diff --git a/cmd/filnio-engine/main.go b/cmd/filnio-engine/main.go
+new file mode 100644
+index 0000000..0488860
+--- /dev/null
++++ b/cmd/filnio-engine/main.go
+@@ -0,0 +1,14 @@
++// FILNIO storage engine: rclone (MIT), with a small managed-cache extension.
++package main
++
++import (
++	_ "github.com/rclone/rclone/backend/filnio"
++	_ "github.com/rclone/rclone/backend/local"
++	_ "github.com/rclone/rclone/backend/sftp"
++	"github.com/rclone/rclone/cmd"
++	_ "github.com/rclone/rclone/cmd/cmount"
++	_ "github.com/rclone/rclone/cmd/rc"
++	_ "github.com/rclone/rclone/cmd/version"
++)
++
++func main() { cmd.Main() }
+diff --git a/vfs/managed.go b/vfs/managed.go
+new file mode 100644
+index 0000000..a03ba53
+--- /dev/null
++++ b/vfs/managed.go
+@@ -0,0 +1,260 @@
++package vfs
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config"
++	"github.com/rclone/rclone/fs/rc"
++	"github.com/rclone/rclone/lib/diskusage"
++	"github.com/rclone/rclone/vfs/vfscommon"
++)
++
++var managedPolicyMu sync.Mutex
++var managedErrors sync.Map
++
++func managedName(in rc.Params) (string, error) {
++	name, err := in.GetString("name")
++	if err != nil {
++		return "", err
++	}
++	if name == "" || strings.ContainsAny(name, "\\:\x00") || path.IsAbs(name) || path.Clean(name) != name || name == ".." || strings.HasPrefix(name, "../") {
++		return "", fmt.Errorf("a relative file path is required")
++	}
++	return name, nil
++}
++
++func init() {
++	for _, action := range []string{"status", "pin", "unpin", "evict", "pin-folder", "unpin-folder"} {
++		rc.Add(rc.Call{Path: "filnio/" + action, Title: "FILNIO managed local cache " + action, Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
++			v, err := getVFS(in)
++			if err != nil {
++				return nil, err
++			}
++			if v.cache == nil || v.Opt.CacheMode != vfscommon.CacheModeFull {
++				return nil, fmt.Errorf("full cache required")
++			}
++			if action == "status" {
++				errors := map[string]string{}
++				managedErrors.Range(func(k, val any) bool {
++					key := k.(managedErrorKey)
++					if key.v == v {
++						errors[key.name] = val.(string)
++					}
++					return true
++				})
++				p, e := v.folderPolicy()
++				if e != nil {
++					errors["folders"] = e.Error()
++				}
++				connection := "unknown"
++				if s, ok := v.f.(interface{ FilnioConnectionStatus() string }); ok {
++					connection = s.FilnioConnectionStatus()
++				}
++				return rc.Params{"version": 2, "entries": v.cache.ManagedEntries(), "folders": p.Folders, "folderPlans": p.Plans, "connection": connection, "errors": errors, "cacheLimit": int64(v.Opt.CacheMaxSize), "minimumFree": int64(v.Opt.CacheMinFreeSpace), "maxAgeSeconds": time.Duration(v.Opt.CacheMaxAge).Seconds()}, nil
++			}
++			name, err := managedName(in)
++			if err != nil {
++				return nil, err
++			}
++			managedPolicyMu.Lock()
++			defer managedPolicyMu.Unlock()
++			switch action {
++			case "pin-folder":
++				err = v.pinFolder(ctx, name)
++			case "unpin-folder":
++				err = v.unpinFolder(name)
++			case "pin":
++				err = v.managedPin(name)
++			case "unpin":
++				if len(v.cache.ManagedEntry(name).FolderPins) > 0 {
++					return nil, fmt.Errorf("this file inherits folder retention; change the containing folder policy")
++				}
++				err = v.cache.SetPinned(name, false)
++			case "evict":
++				freed, e := v.cache.Evict(name)
++				return rc.Params{"freedBytes": freed}, e
++			}
++			if err != nil {
++				if action == "pin-folder" || action == "unpin-folder" {
++					managedErrors.Store(managedErrorKey{v, name}, err.Error())
++				}
++				return nil, err
++			}
++			managedErrors.Delete(managedErrorKey{v, name})
++			return rc.Params{"entry": v.cache.ManagedEntry(name)}, nil
++		}})
++	}
++}
++
++type managedErrorKey struct {
++	v    *VFS
++	name string
++}
++
++func (v *VFS) managedSpace(needed int64) error {
++	u, err := diskusage.New(config.GetCacheDir())
++	if err != nil {
++		return err
++	}
++	reserve := int64(v.Opt.CacheMinFreeSpace)
++	if reserve < 0 {
++		reserve = 0
++	}
++	if needed > 0 && int64(u.Available)-reserve < needed {
++		return fmt.Errorf("not enough local free space above the reserve; release other cached files first")
++	}
++	return nil
++}
++
++func (v *VFS) managedPin(name string) error {
++	n, err := v.Stat(name)
++	if err != nil {
++		return err
++	}
++	if n.IsDir() {
++		return fmt.Errorf("select files to keep locally")
++	}
++	wanted := n.Size()
++	for _, e := range v.cache.ManagedEntries() {
++		if e.Pinned && e.Name != name {
++			wanted += e.Size
++		}
++	}
++	if v.Opt.CacheMaxSize > 0 && wanted > int64(v.Opt.CacheMaxSize) {
++		return fmt.Errorf("pinned files would exceed the local cache limit")
++	}
++	missing := n.Size() - v.cache.ManagedEntry(name).CachedBytes
++	if err = v.managedSpace(missing); err != nil {
++		return err
++	}
++	f, err := v.OpenFile(name, os.O_RDONLY, 0)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	// Force the VFS handle to open and check the remote fingerprint, even for
++	// an empty file. The actual download continues independently of FILNIO UI.
++	_, err = f.Read(make([]byte, 1))
++	if err != nil && err != io.EOF {
++		return err
++	}
++	return v.cache.SetPinned(name, true)
++}
++
++func (v *VFS) hydrateManaged(ctx context.Context, name string) error {
++	s := v.cache.ManagedEntry(name)
++	if !s.Pinned || s.Dirty || s.Open {
++		return nil
++	}
++	f, err := v.OpenFile(name, os.O_RDONLY, 0)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	_, err = f.Read(make([]byte, 1))
++	if err != nil && err != io.EOF {
++		return err
++	}
++	s = v.cache.ManagedEntry(name)
++	if s.Complete || !s.Pinned || s.Dirty {
++		return nil
++	}
++	if _, err = f.Seek(0, io.SeekStart); err != nil {
++		return err
++	}
++	buf := make([]byte, 1024*1024)
++	for {
++		if err = ctx.Err(); err != nil {
++			return err
++		}
++		s = v.cache.ManagedEntry(name)
++		if !s.Pinned || s.Dirty {
++			return nil
++		}
++		if err = v.managedSpace(int64(len(buf))); err != nil {
++			return err
++		}
++		_, err = f.Read(buf)
++		if err == io.EOF {
++			return nil
++		}
++		if err != nil {
++			return err
++		}
++	}
++}
++
++const managedPollInterval = 15 * time.Second
++
++// A missing Windows cache device affects every pin on that volume. Other
++// errors belong to the individual file and must not delay unrelated pins.
++func pollManagedPins(pins map[string][]string, cacheDir string, visit func(string) error) time.Duration {
++	const errorNoSuchDevice = syscall.Errno(433)
++	for name := range pins {
++		err := visit(name)
++		var pathErr *os.PathError
++		if runtime.GOOS != "windows" || !errors.As(err, &pathErr) || !errors.Is(pathErr, errorNoSuchDevice) {
++			continue
++		}
++		rel, relErr := filepath.Rel(cacheDir, pathErr.Path)
++		if relErr == nil && filepath.IsLocal(rel) {
++			return time.Minute
++		}
++	}
++	return managedPollInterval
++}
++
++// The mount owns this worker. Closing the UI does not cancel pinned downloads;
++// an interrupted download resumes from its recorded ranges after mount restart.
++func (v *VFS) managedWorker(ctx context.Context) {
++	interval := managedPollInterval
++	tick := time.NewTicker(interval)
++	defer tick.Stop()
++	defer func() {
++		managedErrors.Range(func(k, val any) bool {
++			if k.(managedErrorKey).v == v {
++				managedErrors.Delete(k)
++			}
++			return true
++		})
++	}()
++	nextFolderScan := time.Time{}
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-tick.C:
++		}
++		if interval == managedPollInterval && time.Now().After(nextFolderScan) {
++			v.refreshFolders(ctx)
++			nextFolderScan = time.Now().Add(time.Minute)
++		}
++		next := pollManagedPins(v.cache.ManagedPins(), config.GetCacheDir(), func(name string) error {
++			err := v.hydrateManaged(ctx, name)
++			key := managedErrorKey{v, name}
++			if err != nil {
++				managedErrors.Store(key, err.Error())
++				fs.Errorf(name, "FILNIO local retention: %v", err)
++			} else {
++				managedErrors.Delete(key)
++			}
++			return err
++		})
++		if next != interval {
++			interval = next
++			tick.Reset(next)
++		}
++	}
++}
+diff --git a/vfs/managed_folders.go b/vfs/managed_folders.go
+new file mode 100644
+index 0000000..601adf9
+--- /dev/null
++++ b/vfs/managed_folders.go
+@@ -0,0 +1,265 @@
++package vfs
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config"
++)
++
++type folderPolicy struct {
++	Version int                 `json:"version"`
++	Folders []string            `json:"folders"`
++	Plans   map[string][]string `json:"plans"`
++}
++
++func (v *VFS) folderPolicyPath() string {
++	return filepath.Join(config.GetCacheDir(), "filnio-policies", fmt.Sprintf("%x.json", sha256.Sum256([]byte(fs.ConfigString(v.f)))))
++}
++func (v *VFS) folderPolicy() (folderPolicy, error) {
++	p := folderPolicy{Version: 1, Folders: []string{}}
++	b, e := os.ReadFile(v.folderPolicyPath())
++	if os.IsNotExist(e) {
++		return p, nil
++	}
++	if e != nil {
++		return p, e
++	}
++	if e = json.Unmarshal(b, &p); e != nil {
++		return p, e
++	}
++	if p.Version != 1 {
++		return p, fmt.Errorf("unsupported retention policy")
++	}
++	if p.Plans == nil {
++		p.Plans = map[string][]string{}
++	}
++	for _, n := range p.Folders {
++		if _, e := managedName(map[string]any{"name": n}); e != nil {
++			return p, e
++		}
++	}
++	return p, nil
++}
++func (v *VFS) saveFolderPolicy(p folderPolicy) error {
++	dest := v.folderPolicyPath()
++	if e := os.MkdirAll(filepath.Dir(dest), 0700); e != nil {
++		return e
++	}
++	f, e := os.CreateTemp(filepath.Dir(dest), ".retention-*")
++	if e != nil {
++		return e
++	}
++	defer os.Remove(f.Name())
++	e = json.NewEncoder(f).Encode(p)
++	if e == nil {
++		e = f.Sync()
++	}
++	ce := f.Close()
++	if e != nil {
++		return e
++	}
++	if ce != nil {
++		return ce
++	}
++	return os.Rename(f.Name(), dest)
++}
++func inheritedFolders(name string, folders []string) []string {
++	result := []string{}
++	for _, d := range folders {
++		if strings.HasPrefix(name, d+"/") {
++			result = append(result, d)
++		}
++	}
++	return result
++}
++func (v *VFS) planFolder(ctx context.Context, name string) ([]fs.Object, error) {
++	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
++	defer cancel()
++	var files []fs.Object
++	dirs := []string{name}
++	count := 0
++	for len(dirs) > 0 {
++		if e := ctx.Err(); e != nil {
++			return nil, e
++		}
++		d := dirs[0]
++		dirs = dirs[1:]
++		if strings.Count(d, "/") > 128 {
++			return nil, fmt.Errorf("folder is too deeply nested")
++		}
++		entries, e := v.f.List(ctx, d)
++		if e != nil {
++			return nil, e
++		}
++		if status, ok := v.f.(interface{ FilnioConnectionStatus() string }); ok && status.FilnioConnectionStatus() != "online" {
++			return nil, fmt.Errorf("reconnect to NAS before changing folder retention")
++		}
++		seen := map[string]bool{}
++		for _, entry := range entries {
++			count++
++			if count > 100000 {
++				return nil, fmt.Errorf("select a smaller folder (100000 entry limit)")
++			}
++			n := entry.Remote()
++			if !strings.HasPrefix(n, d+"/") {
++				return nil, fmt.Errorf("invalid folder entry")
++			}
++			k := strings.ToLower(n)
++			if seen[k] {
++				return nil, fmt.Errorf("case-only filename conflict in %s; originals were not changed", d)
++			}
++			seen[k] = true
++			if o, ok := entry.(fs.Object); ok {
++				if o.Size() < 0 {
++					return nil, fmt.Errorf("unknown file size")
++				}
++				files = append(files, o)
++			} else if _, ok := entry.(fs.Directory); ok {
++				dirs = append(dirs, n)
++			}
++		}
++	}
++	return files, nil
++}
++func (v *VFS) folderBudget(files []fs.Object) error {
++	sizes := map[string]int64{}
++	cached := map[string]int64{}
++	for _, s := range v.cache.ManagedEntries() {
++		if s.Pinned {
++			sizes[s.Name] = s.Size
++		}
++		cached[s.Name] = s.CachedBytes
++	}
++	var missing int64
++	for _, o := range files {
++		sizes[o.Remote()] = o.Size()
++		if d := o.Size() - cached[o.Remote()]; d > 0 {
++			missing += d
++			if missing < 0 {
++				return fmt.Errorf("retention size overflow")
++			}
++		}
++	}
++	var wanted int64
++	for _, size := range sizes {
++		wanted += size
++		if wanted < 0 {
++			return fmt.Errorf("retention size overflow")
++		}
++	}
++	if v.Opt.CacheMaxSize > 0 && wanted > int64(v.Opt.CacheMaxSize) {
++		return fmt.Errorf("folder retention needs %.2f GiB; local retention budget is %.2f GiB", float64(wanted)/(1<<30), float64(v.Opt.CacheMaxSize)/(1<<30))
++	}
++	return v.managedSpace(missing)
++}
++func (v *VFS) applyFolderFiles(files []fs.Object, folders []string) error {
++	for _, o := range files {
++		inherited := inheritedFolders(o.Remote(), folders)
++		if len(inherited) > 0 {
++			if e := v.cache.PrepareFolderPin(o, inherited); e != nil {
++				return e
++			}
++		}
++	}
++	return nil
++}
++func (v *VFS) pinFolder(ctx context.Context, name string) error {
++	p, e := v.folderPolicy()
++	if e != nil {
++		return e
++	}
++	files, e := v.planFolder(ctx, name)
++	if e != nil {
++		return e
++	}
++	if e = v.folderBudget(files); e != nil {
++		return e
++	}
++	if !slices.Contains(p.Folders, name) {
++		p.Folders = append(p.Folders, name)
++		slices.Sort(p.Folders)
++	}
++	if p.Plans == nil {
++		p.Plans = map[string][]string{}
++	}
++	p.Plans[name] = []string{}
++	for _, o := range files {
++		p.Plans[name] = append(p.Plans[name], o.Remote())
++	}
++	if e = v.saveFolderPolicy(p); e != nil {
++		return e
++	}
++	// Policy is durable before per-file metadata; interrupted initialization is retried.
++	return v.applyFolderFiles(files, p.Folders)
++}
++func (v *VFS) unpinFolder(name string) error {
++	p, e := v.folderPolicy()
++	if e != nil {
++		return e
++	}
++	p.Folders = slices.DeleteFunc(p.Folders, func(n string) bool { return n == name })
++	delete(p.Plans, name)
++	if e = v.saveFolderPolicy(p); e != nil {
++		return e
++	}
++	for _, s := range v.cache.ManagedEntries() {
++		if len(s.FolderPins) > 0 {
++			if e = v.cache.SetFolderPins(s.Name, inheritedFolders(s.Name, p.Folders)); e != nil {
++				return e
++			}
++		}
++	}
++	return nil
++}
++func (v *VFS) refreshFolders(ctx context.Context) {
++	managedPolicyMu.Lock()
++	defer managedPolicyMu.Unlock()
++	p, e := v.folderPolicy()
++	if e != nil {
++		managedErrors.Store(managedErrorKey{v, "folders"}, e.Error())
++		return
++	}
++	for _, folder := range p.Folders {
++		files, e := v.planFolder(ctx, folder)
++		if e == nil {
++			e = v.folderBudget(files)
++		}
++		if e == nil {
++			if p.Plans == nil {
++				p.Plans = map[string][]string{}
++			}
++			p.Plans[folder] = []string{}
++			for _, o := range files {
++				p.Plans[folder] = append(p.Plans[folder], o.Remote())
++			}
++			e = v.saveFolderPolicy(p)
++		}
++		if e == nil {
++			e = v.applyFolderFiles(files, p.Folders)
++		}
++		key := managedErrorKey{v, folder}
++		if e != nil {
++			managedErrors.Store(key, e.Error())
++		} else {
++			managedErrors.Delete(key)
++		}
++	}
++	// Recover interrupted removal of inherited retention without losing explicit pins.
++	for name, folders := range v.cache.ManagedPins() {
++		expected := inheritedFolders(name, p.Folders)
++		if len(folders) > 0 && !slices.Equal(folders, expected) {
++			if e := v.cache.SetFolderPins(name, expected); e != nil {
++				managedErrors.Store(managedErrorKey{v, name}, e.Error())
++			}
++		}
++	}
++}
+diff --git a/vfs/managed_poll_windows_test.go b/vfs/managed_poll_windows_test.go
+new file mode 100644
+index 0000000..08e797f
+--- /dev/null
++++ b/vfs/managed_poll_windows_test.go
+@@ -0,0 +1,41 @@
++package vfs
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestManagedPollCacheDeviceLoss(t *testing.T) {
++	root := t.TempDir()
++	inside := filepath.Join(root, "filnio-metadata", "listing")
++	other := root + "-other"
++	for _, tc := range []struct {
++		name   string
++		err    error
++		visits int
++		delay  time.Duration
++	}{
++		{"missing cache", fmt.Errorf("metadata: %w", &os.PathError{Op: "sync", Path: inside, Err: syscall.Errno(433)}), 1, time.Minute},
++		{"other directory", &os.PathError{Op: "sync", Path: other, Err: syscall.Errno(433)}, 3, managedPollInterval},
++		{"individual file", &os.PathError{Op: "open", Path: inside, Err: os.ErrNotExist}, 3, managedPollInterval},
++		{"network unavailable", errors.New("remote unavailable"), 3, managedPollInterval},
++		{"restored", nil, 3, managedPollInterval},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var seen []string
++			delay := pollManagedPins(map[string][]string{"one": nil, "two": nil, "three": nil}, root, func(name string) error {
++				seen = append(seen, name)
++				return tc.err
++			})
++			require.Len(t, seen, tc.visits)
++			require.Equal(t, tc.delay, delay)
++		})
++	}
++}
+diff --git a/vfs/vfs.go b/vfs/vfs.go
+index 6c0cb7d..d8472ec 100644
+--- a/vfs/vfs.go
++++ b/vfs/vfs.go
+@@ -385,6 +385,9 @@ func (vfs *VFS) SetCacheMode(cacheMode vfscommon.CacheMode) {
+ 		vfs.Opt.CacheMode = cacheMode
+ 		vfs.cancelCache = cancel
+ 		vfs.cache = cache
++		if os.Getenv("FILNIO_MANAGED_CACHE") == "1" && cacheMode == vfscommon.CacheModeFull {
++			go vfs.managedWorker(ctx)
++		}
+ 	}
+ }
+ 
+diff --git a/vfs/vfscache/item.go b/vfs/vfscache/item.go
+index 66b0756..36fc0af 100644
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -75,6 +75,8 @@ type Item struct {
+ 
+ // Info is persisted to backing store
+ type Info struct {
++	Pinned      bool          // FILNIO: keep cached data across automatic cleanup
++	FolderPins  []string      // FILNIO: inherited folder retention, independent of explicit pin
+ 	ModTime     time.Time     // last time file was modified
+ 	ATime       time.Time     // last time file was accessed
+ 	Size        int64         // size of the file
+@@ -123,7 +125,7 @@ func (v Items) Less(i, j int) bool {
+ 
+ // clean the item after its cache file has been deleted
+ func (info *Info) clean() {
+-	*info = Info{}
++	*info = Info{Pinned: info.Pinned, FolderPins: info.FolderPins}
+ 	info.ModTime = time.Now()
+ 	info.ATime = info.ModTime
+ }
+@@ -651,6 +653,25 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
+ 	// Object has disappeared if cacheObj == nil
+ 	if cacheObj != nil {
+ 		o, name := item.o, item.name
++		// Reconnection must not silently overwrite another device's edits.
++		if _, managed := item.c.fremote.(interface{ FilnioConnectionStatus() string }); managed {
++			current, checkErr := item.c.fremote.NewObject(ctx, name)
++			if item.info.Fingerprint == "" {
++				if current != nil {
++					return fmt.Errorf("NAS conflict: a remote file already occupies the new name; local data retained")
++				}
++				if !errors.Is(checkErr, fs.ErrorObjectNotFound) {
++					return fmt.Errorf("cannot establish that new remote name is free: %v", checkErr)
++				}
++			} else {
++				if checkErr != nil {
++					return checkErr
++				}
++				if fs.Fingerprint(ctx, current, item.c.opt.FastFingerprint) != item.info.Fingerprint {
++					return fmt.Errorf("NAS conflict: remote changed; unsent local data retained")
++				}
++			}
++		}
+ 		unlockMutexForCall(&item.mu, func() {
+ 			o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
+ 		})
+@@ -930,7 +951,10 @@ func (item *Item) _checkObject(o fs.Object) error {
+ 			// Set fingerprint
+ 			item.info.Fingerprint = remoteFingerprint
+ 		}
+-		item.info.Size = o.Size()
++		_, managed := item.c.fremote.(interface{ FilnioConnectionStatus() string })
++		if !managed || !item.info.Dirty {
++			item.info.Size = o.Size()
++		}
+ 	}
+ 	item.o = o
+ 
+@@ -1015,7 +1039,7 @@ func (item *Item) RemoveNotInUse(maxAge time.Duration, emptyOnly bool) (removed
+ 	spaceFreed = 0
+ 	removed = false
+ 
+-	if item.opens != 0 || item.info.Dirty || item.graceTimer != nil {
++	if item.opens != 0 || item.info.Dirty || item.info.Pinned || len(item.info.FolderPins) > 0 || item.graceTimer != nil || item.pendingAccesses != 0 {
+ 		return
+ 	}
+ 
+@@ -1049,6 +1073,10 @@ func (item *Item) RemoveNotInUse(maxAge time.Duration, emptyOnly bool) (removed
+ func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
+ 	item.mu.Lock()
+ 	defer item.mu.Unlock()
++	// A pin is a promise to retain bytes, including during disk-pressure cleanup.
++	if item.info.Pinned || len(item.info.FolderPins) > 0 {
++		return SkippedPendingAccess, 0, nil
++	}
+ 
+ 	// The item is not being used now.  Just remove it instead of resetting it.
+ 	// Items in their grace period are treated as in-use; the cache
+diff --git a/vfs/vfscache/managed.go b/vfs/vfscache/managed.go
+new file mode 100644
+index 0000000..de5eedb
+--- /dev/null
++++ b/vfs/vfscache/managed.go
+@@ -0,0 +1,173 @@
++package vfscache
++
++import (
++	"encoding/json"
++	"fmt"
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/lib/ranges"
++	"os"
++	"path/filepath"
++)
++
++// ManagedStatus is a snapshot of locally cached bytes, not a remote freshness claim.
++type ManagedStatus struct {
++	Name        string   `json:"name"`
++	Size        int64    `json:"size"`
++	CachedBytes int64    `json:"cachedBytes"`
++	Complete    bool     `json:"complete"`
++	Pinned      bool     `json:"pinned"`
++	ExplicitPin bool     `json:"explicitPin"`
++	FolderPins  []string `json:"folderPins,omitempty"`
++	Dirty       bool     `json:"dirty"`
++	Open        bool     `json:"open"`
++}
++
++func (item *Item) managedStatus() ManagedStatus {
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	return ManagedStatus{Name: item.name, Size: item.info.Size, CachedBytes: item.info.Rs.Size(), Complete: item._exists() && item.info.Rs.Present(ranges.Range{Pos: 0, Size: item.info.Size}), Pinned: item.info.Pinned || len(item.info.FolderPins) > 0, ExplicitPin: item.info.Pinned, FolderPins: append([]string(nil), item.info.FolderPins...), Dirty: item.info.Dirty, Open: item.opens > 0 || item.pendingAccesses > 0 || item.graceTimer != nil}
++}
++
++// ManagedEntries does not instantiate or hydrate an uncached file.
++func (c *Cache) ManagedEntries() []ManagedStatus {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	entries := make([]ManagedStatus, 0, len(c.item))
++	for _, item := range c.item {
++		entries = append(entries, item.managedStatus())
++	}
++	return entries
++}
++
++// ManagedPins maps each pinned name to its inherited folder pins. Finding work
++// must not stat every cached file, especially if its volume is disconnected.
++func (c *Cache) ManagedPins() map[string][]string {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	pins := make(map[string][]string)
++	for _, item := range c.item {
++		item.mu.Lock()
++		if item.info.Pinned || len(item.info.FolderPins) != 0 {
++			pins[item.name] = append([]string(nil), item.info.FolderPins...)
++		}
++		item.mu.Unlock()
++	}
++	return pins
++}
++
++func (c *Cache) ManagedEntry(name string) ManagedStatus {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if item := c.item[clean(name)]; item != nil {
++		return item.managedStatus()
++	}
++	return ManagedStatus{Name: name}
++}
++
++// SetPinned saves the policy before acknowledging it. The caller must open the
++// VFS file first, so a real backing file and its metadata directory exist.
++func (c *Cache) SetPinned(name string, pinned bool) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	item := c.item[clean(name)]
++	if item == nil {
++		return fmt.Errorf("file is not cached")
++	}
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	old := item.info.Pinned
++	item.info.Pinned = pinned
++	if err := item.saveManagedPolicy(); err != nil {
++		item.info.Pinned = old
++		return err
++	}
++	return nil
++}
++
++// A failed policy update must not truncate existing dirty-file metadata.
++// Other metadata writes use the same item mutex, so they cannot interleave.
++func (item *Item) saveManagedPolicy() error {
++	dest := item.c.toOSPathMeta(item.name)
++	f, err := os.CreateTemp(filepath.Dir(dest), ".filnio-policy-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(f.Name())
++	err = json.NewEncoder(f).Encode(item.info)
++	if err == nil {
++		err = f.Sync()
++	}
++	closeErr := f.Close()
++	if err != nil {
++		return err
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	return os.Rename(f.Name(), dest)
++}
++
++// Evict removes only a clean, closed, unpinned local copy. It never calls the
++// remote's Remove and never cancels a writeback. Lock ordering is Cache -> Item.
++func (c *Cache) Evict(name string) (int64, error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	name = clean(name)
++	item := c.item[name]
++	if item == nil {
++		return 0, nil
++	}
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	if item.info.Pinned || len(item.info.FolderPins) > 0 || item.info.Dirty || item.opens != 0 || item.pendingAccesses != 0 || item.graceTimer != nil || item.closing != nil || item.beingReset {
++		return 0, fmt.Errorf("file is pinned, open, or waiting to sync; local copy retained")
++	}
++	// Delete data before metadata; fail closed if the OS denies deletion.
++	if err := os.Remove(c.toOSPath(name)); err != nil && !os.IsNotExist(err) {
++		return 0, err
++	}
++	freed := item.info.Rs.Size()
++	item.info.clean()
++	if err := os.Remove(c.toOSPathMeta(name)); err != nil && !os.IsNotExist(err) {
++		return freed, err
++	}
++	delete(c.item, name)
++	c.used -= freed
++	if c.used < 0 {
++		c.used = 0
++	}
++	return freed, nil
++}
++
++// PrepareFolderPin initializes cache metadata without fetching file contents.
++func (c *Cache) PrepareFolderPin(o fs.Object, folders []string) error {
++	item := c.Item(o.Remote())
++	if err := item.Open(o); err != nil {
++		return err
++	}
++	err := c.SetFolderPins(o.Remote(), folders)
++	closeErr := item.Close(nil)
++	if err != nil {
++		return err
++	}
++	return closeErr
++}
++
++// SetFolderPins preserves an independent explicit file pin.
++func (c *Cache) SetFolderPins(name string, folders []string) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	item := c.item[clean(name)]
++	if item == nil {
++		return fmt.Errorf("file is not cached")
++	}
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	old := item.info.FolderPins
++	item.info.FolderPins = append([]string(nil), folders...)
++	if err := item.saveManagedPolicy(); err != nil {
++		item.info.FolderPins = old
++		return err
++	}
++	return nil
++}
+diff --git a/vfs/vfscache/managed_test.go b/vfs/vfscache/managed_test.go
+new file mode 100644
+index 0000000..72f3d51
+--- /dev/null
++++ b/vfs/vfscache/managed_test.go
+@@ -0,0 +1,100 @@
++package vfscache
++
++import (
++	"github.com/rclone/rclone/lib/ranges"
++	"github.com/stretchr/testify/require"
++	"testing"
++	"time"
++)
++
++func TestManagedPinnedNamesWithoutBackingFiles(t *testing.T) {
++	c := &Cache{item: make(map[string]*Item)}
++	for _, name := range []string{"explicit", "folder", "ordinary"} {
++		c.item[name] = &Item{name: name}
++	}
++	c.item["explicit"].info.Pinned = true
++	c.item["folder"].info.FolderPins = []string{"group"}
++	pins := c.ManagedPins()
++	require.Equal(t, map[string][]string{"explicit": nil, "folder": {"group"}}, pins)
++	pins["folder"][0] = "changed"
++	require.Equal(t, []string{"group"}, c.item["folder"].info.FolderPins)
++}
++
++func TestManagedCacheProtection(t *testing.T) {
++	_, c := newTestCache(t)
++	item := c.Item("managed.bin")
++	itemWrite(t, item, "uncommitted work")
++	_, err := c.Evict("managed.bin")
++	require.Error(t, err)
++	// Test pin persistence and all automatic cleanup paths independently of
++	// upload timing. This is an isolated test cache, not a mounted user drive.
++	item.mu.Lock()
++	item.info.Dirty = false
++	item.opens = 0
++	item.mu.Unlock()
++	require.NoError(t, c.SetPinned("managed.bin", true))
++	removed, _ := item.RemoveNotInUse(0, false)
++	require.False(t, removed)
++	_, freed, err := item.Reset()
++	require.NoError(t, err)
++	require.Zero(t, freed)
++	_, err = c.Evict("managed.bin")
++	require.Error(t, err)
++	loaded := newItem(c, "managed.bin")
++	require.True(t, loaded.managedStatus().Pinned)
++	item.mu.Lock()
++	item.info.clean()
++	require.True(t, item.info.Pinned)
++	item.mu.Unlock()
++	require.NoError(t, c.SetPinned("managed.bin", false))
++	item.mu.Lock()
++	item.opens = 1
++	item.mu.Unlock()
++	_, err = c.Evict("managed.bin")
++	require.Error(t, err)
++	item.mu.Lock()
++	item.opens = 0
++	item.pendingAccesses = 1
++	item.mu.Unlock()
++	_, err = c.Evict("managed.bin")
++	require.Error(t, err)
++	item.mu.Lock()
++	item.pendingAccesses = 0
++	item.info.Dirty = true
++	item.mu.Unlock()
++	_, err = c.Evict("managed.bin")
++	require.Error(t, err)
++	item.mu.Lock()
++	item.info.Dirty = false
++	item.mu.Unlock()
++	_, err = c.Evict("managed.bin")
++	require.NoError(t, err)
++	require.Empty(t, c.ManagedEntries())
++	if item.fd != nil {
++		item.fd.Close()
++	}
++}
++
++func TestManagedPartialIsNotComplete(t *testing.T) {
++	_, c := newTestCache(t)
++	item := c.Item("partial.bin")
++	require.NoError(t, item.Open(nil))
++	require.NoError(t, item.Truncate(1024))
++	item.mu.Lock()
++	item.info.Rs = ranges.Ranges{{Pos: 0, Size: 512}}
++	item.mu.Unlock()
++	require.False(t, c.ManagedEntry("partial.bin").Complete)
++	item.mu.Lock()
++	item.info.Rs = ranges.Ranges{{Pos: 0, Size: 1024}}
++	item.mu.Unlock()
++	require.True(t, c.ManagedEntry("partial.bin").Complete)
++	item.mu.Lock()
++	item.info.Dirty = false
++	item.opens = 0
++	item.mu.Unlock()
++	if item.fd != nil {
++		item.fd.Close()
++		item.fd = nil
++	}
++	item.RemoveNotInUse(time.Nanosecond, false)
++}

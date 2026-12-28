@@ -1,0 +1,91 @@
+{
+  "name": "filnio",
+  "version": "0.6.3",
+  "description": "FILNIO desktop file manager for local and remote places.",
+  "author": "local",
+  "private": true,
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "start": "node server.js",
+    "app": "electron .",
+    "smoke": "node scripts/smoke-desktop.mjs && node scripts/test-sftp-identity.mjs && node scripts/test-managed-storage.mjs && node scripts/test-archives.mjs && node --test scripts/test-mac-compatibility.mjs",
+    "make-icon": "node scripts/make-icon.mjs",
+    "dist": "electron-builder --dir",
+    "dist:win": "npm ci --omit=optional && electron-builder --win portable --publish never",
+    "dist:mac": "npm ci --omit=optional && sh scripts/check-mac-storage.sh && electron-builder --mac dmg --universal --publish never -c.forceCodeSigning=true -c.mac.notarize=true -c.dmg.sign=true && sh scripts/verify-mac-release.sh",
+    "dist:linux": "electron-builder --linux AppImage",
+    "dist:mac:rc": "npm ci --omit=optional && sh scripts/check-mac-storage.sh && electron-builder --mac dmg --universal --publish never -c.mac.identity=- -c.mac.hardenedRuntime=false -c.mac.notarize=false && sh scripts/verify-mac-package.sh"
+  },
+  "dependencies": {
+    "@zip.js/zip.js": "2.8.61",
+    "basic-ftp": "^6.0.1",
+    "express": "^5.1.0",
+    "multer": "^2.0.2",
+    "ssh2-sftp-client": "^12.0.1",
+    "tar-stream": "^3.2.2"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "electron": "^44.13.3",
+    "electron-builder": "^26.18.0",
+    "png-to-ico": "^3.0.2"
+  },
+  "build": {
+    "appId": "app.filnio.desktop",
+    "productName": "FILNIO",
+    "asar": true,
+    "asarUnpack": [
+      "managed-storage.ps1"
+    ],
+    "files": [
+      "app-server.js",
+      "archives.js",
+      "media-addon.js",
+      "managed-storage.js",
+      "managed-storage.ps1",
+      "main.js",
+      "server.js",
+      "build/**/*",
+      "public/**/*",
+      "package.json",
+      "macos-storage.js",
+      "file-input.cjs"
+    ],
+    "icon": "build/icon",
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": [
+        "portable"
+      ]
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.utilities",
+      "minimumSystemVersion": "13.0",
+      "icon": "build/icon.icns",
+      "extraResources": [
+        {
+          "from": "nas-build",
+          "to": "nas"
+        }
+      ]
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Utility"
+    }
+  },
+  "overrides": {
+    "minimatch@>=7 <11.0.10": "11.0.28",
+    "semver@>=7 <7.8.6": "7.8.6",
+    "tar@^7": "8.0.2",
+    "cross-spawn@^7.0.0": "7.1.1"
+  }
+}

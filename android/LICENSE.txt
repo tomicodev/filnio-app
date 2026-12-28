@@ -1,0 +1,33 @@
+FILNIO for Android
+© 2026 TOMICO
+
+SPDX-License-Identifier: MPL-2.0
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+このディレクトリに含まれる TOMICO のソースコード、テスト、ビルド用スクリプトには、
+別の表示がある場合を除き Mozilla Public License 2.0 を適用します。
+ライセンス全文はリポジトリ直下の LICENSE にあります。
+
+FILNIO の名称、ロゴ、アプリアイコンなどのブランド素材は別扱いです。
+本ライセンスによって公式版を名乗る権利や商標権が付与されることはありません。
+第三者が権利を持つ著作物には各ライセンスが適用されます。
+app/src/main/assets/licenses/ と tools/licenses/ にある原文や著作権表示も参照してください。
+
+The MPL notice covers TOMICO's source code, tests and build scripts in
+this directory unless otherwise indicated. See LICENSE at the repository
+root. The FILNIO name, logo and app icon are separate brand assets.
+Third-party works retain their respective licenses and notices.
+
+FILNIO for Android 0.3.31（バージョンコード 37）
+オープンソースの利用と再リンクについて
+
+FILNIO は SMB 接続に jcifs-ng 2.1.10 を使用しています。このライブラリとその利用には GNU Lesser General Public License（GNU LGPL）が適用されます。LGPL 2.1 の全文、著作権表示、ライブラリの対応するソース、アプリのオブジェクトコード、再リンクの手順を、APK と同じ配布ページの FILNIO-0.3.31-android-relink.zip で提供します。
+
+利用者は、ご自身の利用のために FILNIO を改変できます。これには、ライブラリを改変または差し替えてアプリを再リンクすること、およびその改変をデバッグするために必要なリバースエンジニアリングを行うことが含まれます。第三者の著作物には各ライセンスが適用されます。この案内はそれらのライセンスによって認められる権利を制限しません。各ソースに記載されている後のバージョンのライセンスを選択する権利もそのままです。
+
+再リンク用 ZIP の upstream/LICENSE に LGPL 2.1 の全文、app/src/main/assets/licenses/ に著作権と各種ライセンスの表示があります。アプリの「オープンソースライセンス」からも表示できます。
+
+公式ソース https://github.com/AgNO3/jcifs-ng/tree/jcifs-ng-2.1.10

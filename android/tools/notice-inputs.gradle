@@ -1,0 +1,18 @@
+// Run through android_notices.py. Resolve only the selected application's runtime files.
+gradle.afterProject { project ->
+    if (project.path == ':app') {
+        project.tasks.register('filnioNoticeInputs') {
+            doLast {
+                def rows = project.configurations.releaseRuntimeClasspath.incoming.artifacts.artifacts.collect { artifact ->
+                    def component = artifact.id.componentIdentifier
+                    if (!(component instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier)) {
+                        throw new GradleException("Notice review needed for a non-Maven runtime dependency")
+                    }
+                    [id: component.displayName, path: artifact.file.absolutePath]
+                }
+                if (!rows) throw new GradleException('Empty runtime artifact list')
+                new File(project.property('filnioNoticeInputsFile')).setText(groovy.json.JsonOutput.toJson(rows), 'UTF-8')
+            }
+        }
+    }
+}

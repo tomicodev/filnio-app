@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>FILNIO</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/styles.css?v=20261228-selection" />
+    <link rel="stylesheet" href="/library.css?v=20261228-selection" />
+    <link rel="stylesheet" href="/favorites.css?v=20261228-selection" />
+  </head>
+  <body>
+    <div class="app" id="app">
+      <button id="sidebarScrim" class="sidebar-scrim" aria-label="サイドバーを閉じる"></button>
+      <aside class="sidebar" id="sidebar">
+        <header class="brand">
+          <img class="brand-icon" src="/filnio-mark.svg" alt="" />
+          <div>
+            <h1>FILNIO</h1>
+            <p id="appState"></p>
+          </div>
+          <button id="sidebarCloseBtn" class="icon-btn sidebar-close" title="サイドバーを閉じる" aria-label="サイドバーを閉じる"><span class="material-symbols-outlined">close</span></button>
+        </header>
+
+        <button id="homeBtn" class="side-primary"><span class="material-symbols-outlined">home</span><span>ホーム</span></button>
+
+        <section id="favoriteList" class="side-section" hidden></section>
+        <section class="side-section">
+          <div class="side-title">場所</div>
+          <nav id="locationList" class="side-list"></nav>
+        </section>
+
+        <section class="side-section">
+          <div class="side-title network-title">接続先<button id="newConnectionBtn" class="icon-btn" title="接続を追加" aria-label="接続を追加"><span class="material-symbols-outlined">add</span></button></div>
+          <nav id="serverList" class="side-list"></nav>
+          <nav id="sshList" class="side-list compact"></nav>
+        </section>
+
+        <footer class="sidebar-footer">
+          <button id="disconnectBtn" disabled><span class="material-symbols-outlined">link_off</span><span>切断</span></button>
+        </footer>
+      </aside>
+
+      <main class="main">
+        <header class="toolbar">
+          <button id="sidebarToggle" class="icon-btn" title="サイドバー" aria-label="サイドバー"><span class="material-symbols-outlined">menu</span></button>
+          <button id="backBtn" class="icon-btn" title="戻る" aria-label="戻る"><span class="material-symbols-outlined">arrow_back</span></button>
+          <button id="navForwardBtn" class="icon-btn" title="進む" aria-label="進む"><span class="material-symbols-outlined">arrow_forward</span></button>
+          <div class="title-block">
+            <strong id="viewTitle">ホーム</strong>
+            <span id="viewSubtitle"></span>
+          </div>
+          <div class="toolbar-spacer"></div>
+          <div class="search-wrap">
+            <span class="material-symbols-outlined">search</span>
+            <datalist id="fileCommands"><option value=">名前変更"></option><option value=">転送履歴"></option><option value=">分割表示"></option></datalist>
+            <input id="searchInput" type="search" placeholder="名前で検索 / > で操作" aria-label="このフォルダ内を検索" />
+            <button id="searchClearBtn" class="icon-btn hidden" aria-label="検索を解除"><span class="material-symbols-outlined">close</span></button>
+          </div>
+          <button id="favoriteToggle" type="button" class="icon-btn" hidden aria-label="お気に入りに追加"></button>
+          <button id="refreshBtn" class="icon-btn" title="更新" aria-label="更新"><span class="material-symbols-outlined">refresh</span></button>
+          <button class="icon-btn" id="appearanceBtn" popovertarget="appearancePanel" title="表示オプション" aria-label="表示オプション"><span class="material-symbols-outlined">tune</span></button>
+          <button id="viewToggleBtn" class="icon-btn" title="表示切替" aria-label="表示切替"><span class="material-symbols-outlined">grid_view</span></button>
+          <button id="moreBtn" class="icon-btn" title="その他" aria-label="その他"><span class="material-symbols-outlined">more_vert</span></button>
+        </header>
+
+        <nav id="folderTabs" role="tablist" aria-label="フォルダのタブ" hidden></nav>
+        <section class="pathbar" id="pathbar">
+          <div id="breadcrumb" class="breadcrumb"></div>
+          <button id="editPath" class="icon-btn" aria-label="パスを入力" title="パスを入力"><span class="material-symbols-outlined">edit</span></button>
+          <input id="pathInput" aria-label="フォルダーのパス" spellcheck="false" />
+          <button id="goBtn">移動</button>
+        </section>
+
+        <section id="homeView" class="home-view">
+          <header class="library-heading">
+            <h2>ホーム</h2>
+            <div class="home-search">
+              <span class="material-symbols-outlined">search</span>
+              <input id="homeSearchInput" type="search" placeholder="ファイル・場所を検索" aria-label="ホームを検索" />
+            </div>
+          </header>
+          <section class="library-folders">
+            <h2 id="placesHeading">フォルダ</h2>
+            <div class="category-grid" id="categoryGrid"></div>
+          </section>
+          <div class="library-places">
+            <section>
+              <div class="section-head"><h2>接続先</h2><div class="section-actions">
+                <button id="networkPlaceBtn" type="button" title="共有フォルダを追加" aria-label="共有フォルダを追加"><span class="material-symbols-outlined">folder_shared</span></button>
+                <button id="homeConnectBtn" type="button" title="接続を追加" aria-label="接続を追加"><span class="material-symbols-outlined">add</span></button>
+              </div></div>
+              <div id="connectionGrid" class="storage-grid"></div>
+            </section>
+            <section>
+              <div class="section-head"><h2>ストレージ</h2></div>
+              <div class="storage-grid" id="storageGrid"></div>
+              <div id="managedStorage" class="managed-storage hidden" aria-live="polite"></div>
+            </section>
+          </div>
+          <section class="library-recents">
+            <div class="section-head"><h2>最近のファイル</h2><button id="recentRefreshBtn" title="最近のファイルを更新" aria-label="最近のファイルを更新"><span class="material-symbols-outlined">refresh</span></button></div>
+            <div id="recentStrip" class="recent-strip"></div>
+          </section>
+        </section>
+
+        <section id="workspace" class="workspace hidden">
+          <section id="browser" class="browser">
+            <div class="list-head" id="listHead">
+              <button type="button" class="head-cell" data-sort="name">名前<span class="sort-arrow material-symbols-outlined"></span></button>
+              <button type="button" class="head-cell" data-sort="size">サイズ<span class="sort-arrow material-symbols-outlined"></span></button>
+              <button type="button" class="head-cell" data-sort="modified">更新日時<span class="sort-arrow material-symbols-outlined"></span></button>
+              <button type="button" class="head-cell" data-sort="kind">種類<span class="sort-arrow material-symbols-outlined"></span></button>
+            </div>
+            <div id="fileRows" class="file-list" tabindex="-1"></div>
+            <footer class="statusbar" id="statusbar" role="status" aria-atomic="true"></footer>
+          </section>
+          <aside id="previewPane" class="preview-pane" aria-label="プレビュー"></aside>
+          <div id="previewResizer" class="pane-resizer" title="ドラッグで幅を変更 / ダブルクリックで既定幅"></div>
+        </section>
+      </main>
+      <div id="sidebarResizer" class="pane-resizer" title="ドラッグで幅を変更 / ダブルクリックで既定幅"></div>
+    </div>
+
+    <dialog id="connectDialog">
+      <form id="connectForm" method="dialog" class="connect-dialog">
+        <header>
+        <h2 id="connectDialogTitle">リモート接続</h2>
+          <button type="button" id="closeDialogBtn" class="icon-btn" aria-label="閉じる" title="閉じる"><span class="material-symbols-outlined">close</span></button>
+        </header>
+        <p class="settings-note" id="connectNote" hidden></p>
+        <label>名前<input name="name" placeholder="例：自宅のNAS" /></label>
+        <div class="two-col protocol-row">
+          <label>方式
+            <select name="protocol" id="protocolSelect">
+              <option value="sftp">SFTP</option>
+              <option value="ftp">FTP</option>
+              <option value="ftps">FTPS</option>
+            </select>
+          </label>
+          <label>ポート<input name="port" id="portInput" type="number" value="22" required /></label>
+        </div>
+        <div class="two-col">
+          <label>サーバー<input name="host" placeholder="nas.example.test" required /></label>
+          <label>ユーザー名<input name="username" autocomplete="username" required /></label>
+        </div>
+        <label>パスワード<input name="password" type="password" autocomplete="current-password" /></label>
+        <details id="privateKeyLabel" class="key-options"><summary>秘密鍵で接続</summary><label>秘密鍵<textarea name="privateKey" rows="3" spellcheck="false"></textarea></label></details>
+        <label>開始フォルダ<input name="initialPath" placeholder="/" /></label>
+        <label class="connect-inline-check"><input type="checkbox" id="rememberCredentialsToggle" checked />接続情報を保存</label>
+        <p id="connectStatus" class="connect-status" role="status" hidden></p>
+        <footer>
+          <button type="button" id="saveServerBtn">保存</button>
+          <button type="button" id="testConnectBtn">テスト</button>
+          <button type="submit" class="primary"><span class="material-symbols-outlined">link</span>接続</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <section id="appearancePanel" popover aria-labelledby="appearanceHeading">
+      <header><h2 id="appearanceHeading">表示オプション</h2><button type="button" id="appearanceReset">標準に戻す</button></header>
+      <div class="folder-options">
+        <label>種類<select id="typeFilter" aria-label="ファイルの種類"><option value="all">すべて</option><option value="folders">フォルダ</option><option value="images">画像</option><option value="videos">動画</option><option value="audio">音声</option><option value="documents">文書</option><option value="archives">圧縮ファイル</option></select></label>
+        <label>並べ替え<select id="folderSort" aria-label="並べ替え">
+          <option value="name-asc">名前 A → Z</option><option value="name-desc">名前 Z → A</option>
+          <option value="modified-desc">更新日時が新しい順</option><option value="modified-asc">更新日時が古い順</option>
+          <option value="size-desc">サイズが大きい順</option><option value="size-asc">サイズが小さい順</option>
+          <option value="kind-asc">種類 A → Z</option><option value="kind-desc">種類 Z → A</option>
+        </select></label>
+        <button type="button" id="resetFiltersBtn" class="hidden">絞り込みを解除</button>
+      </div>
+      <label for="appearanceFont">ファイル名 <output for="appearanceFont"></output></label>
+      <input type="range" id="appearanceFont" data-pref="font" min="12" max="22" value="14">
+      <label for="appearanceRow">一覧の行の高さ <output for="appearanceRow"></output></label>
+      <input type="range" id="appearanceRow" data-pref="row" min="36" max="76" step="2" value="50">
+      <label for="appearanceTile">サムネイル <output for="appearanceTile"></output></label>
+      <input type="range" id="appearanceTile" data-pref="tile" min="96" max="256" step="8" value="144">
+    </section>
+
+    <dialog id="settingsDialog">
+      <form id="settingsForm" method="dialog" class="connect-dialog">
+        <header>
+          <h2>設定</h2>
+          <button type="button" id="settingsCloseBtn" class="icon-btn" aria-label="閉じる" title="閉じる"><span class="material-symbols-outlined">close</span></button>
+        </header>
+        <p class="settings-note">接続先の自動配布は任意です。設定しなくてもFILNIOのファイル管理機能は動作します。</p>
+        <label>接続先配布URL<input name="lifeOsBaseUrl" id="settingsUrlInput" placeholder="https://example.test" /></label>
+        <label>LifeOS APIトークン<input name="lifeOsApiToken" id="settingsTokenInput" type="password" placeholder="変更する場合のみ入力" autocomplete="off" /></label>
+        <p class="settings-note" id="settingsTokenState"></p>
+        <div id="settingsForgetRow" hidden><label class="connect-inline-check"><input type="checkbox" id="settingsForgetToken" />保存したトークンを削除</label></div>
+        <p class="settings-note">登録すると起動時と保存時に接続先一覧を取得します。配布URLを変更した場合、以前のトークンは引き継ぎません。</p>
+        <hr class="settings-sep" />
+        <details id="macNasSetup" class="extension-tools" hidden><summary>NASを追加</summary>
+          <label>接続確認済みのSSHホスト名<input id="macNasAlias" placeholder="nas" /></label>
+          <label>NASのフォルダー<input id="macNasRoot" placeholder="/data/library" /></label>
+          <label>キャッシュ上限の目安（GiB）<input type="number" id="macNasCache" min="1" max="65536" value="48" /></label>
+          <label>確保したい空き容量（GiB）<input type="number" id="macNasFree" min="1" max="65536" value="32" /></label>
+          <button type="button" id="macNasConnect">NASに接続</button>
+        </details>
+        <p class="settings-note">拡張再生（任意）</p>
+        <p class="settings-note" id="settingsMediaState"></p>
+          <button type="button" id="installMediaAddon" hidden>FFmpegを追加</button>
+        <details class="extension-tools"><summary>解凍エンジン・再生ツールの詳細</summary>
+          <p id="archiveToolState" class="settings-note"></p>
+          <div><button type="button" id="chooseArchiveTool">bsdtarを選択</button> <button type="button" id="resetArchiveTool">自動検出に戻す</button></div>
+          <label>REDlineのパス<input name="redlinePath" id="settingsRedlineInput" placeholder="自動検出" autocomplete="off" /></label>
+        <label>FFmpegのパス<input name="ffmpegPath" id="settingsFfmpegInput" placeholder="自動検出" autocomplete="off" /></label>
+          </details>
+        <footer>
+          <button type="button" id="settingsCancelBtn">キャンセル</button>
+          <button type="submit" class="primary"><span class="material-symbols-outlined">save</span>保存</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog id="confirmDialog">
+      <div class="confirm-dialog">
+        <header>
+          <h2 id="confirmTitle">確認</h2>
+        </header>
+        <p id="confirmMessage" class="confirm-message"></p>
+        <footer>
+          <button type="button" id="confirmCancelBtn">キャンセル</button>
+          <button type="button" id="confirmOkBtn" class="primary">OK</button>
+        </footer>
+      </div>
+    </dialog>
+
+    <div id="contextMenu" class="context-menu hidden" role="menu"></div>
+
+    <dialog id="helpDialog">
+      <div class="help-dialog">
+        <header>
+          <h2>キーボードショートカット</h2>
+          <button type="button" id="helpCloseBtn" class="icon-btn" aria-label="閉じる"><span class="material-symbols-outlined">close</span></button>
+        </header>
+        <div class="help-grid">
+          <span>Ctrl / ⌘ + T・W</span><span>タブを開く・閉じる。Ctrl + Tabで次のタブへ</span>
+          <span>Ctrl / ⌘ + A・C・X・V</span><span>全選択・コピー・切り取り・貼り付け。Macは ⌥⌘V で移動</span>
+          <span>矢印 / Shift + 矢印</span><span>項目を選択 / 範囲選択。Home・Endで先頭・末尾へ</span>
+          <span>Ctrl / ⌘ + クリック</span><span>選択を追加・解除。Shift + クリックで範囲選択</span>
+          <span>Ctrl / ⌘ + Z</span><span>この端末での移動・名前変更を取り消す。Ctrl+Y または ⇧⌘Z でやり直す</span>
+          <span>Ctrl / ⌘ + Shift + C</span><span>選択した項目のパスをコピー</span>
+          <span>Ctrl / ⌘ + F・L</span><span>検索・パス入力。Macは ⇧⌘G でもパス入力</span>
+          <span>Ctrl / ⌘ + Shift + N</span><span>フォルダを作成</span>
+          <span>Enter / ⌘↓・⌘O</span><span>開く（Windows / Mac）</span>
+          <span>F2 / MacのReturn</span><span>名前を変更</span>
+          <span>Delete / ⌘⌫</span><span>削除の確認を開く</span>
+          <span>Alt + Enter / ⌘I</span><span>選択した項目の情報</span>
+          <span>Space / Esc</span><span>プレビューを開く・閉じる。開いたまま矢印キーで前後の項目へ</span>
+          <span>F5 / Ctrl・⌘ + R</span><span>フォルダを更新</span>
+          <span>Alt + ← → / ⌘[ ]</span><span>履歴を戻る・進む。横スワイプとマウスの戻る・進むにも対応</span>
+          <span>Alt + ↑ / ⌘↑</span><span>親フォルダへ</span>
+          <span>Ctrl / ⌘ + 1・2</span><span>グリッド・一覧。ピンチでサイズ変更</span>
+          <span>ドラッグ</span><span>フォルダへ移動。Ctrl（MacはOption）でコピー。外からドロップするとコピー</span>
+          <span>Shift + ドラッグ</span><span>この端末の項目をFinder・エクスプローラーなどの別アプリへ渡す</span>
+          <span>文字キー</span><span>先頭一致でジャンプ</span>
+          <span>Esc</span><span>選択解除 / 閉じる</span>
+          <span>?</span><span>このヘルプ</span>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="infoDialog">
+      <div class="info-dialog">
+        <header>
+          <h2 id="infoTitle">情報</h2>
+          <button id="infoCloseBtn" class="icon-btn" type="button" aria-label="閉じる"><span class="material-symbols-outlined">close</span></button>
+        </header>
+        <div id="infoBody" class="info-body"></div>
+        <footer>
+          <button type="button" id="infoCopyPathBtn"><span class="material-symbols-outlined">content_copy</span>パスをコピー</button>
+        </footer>
+      </div>
+    </dialog>
+
+    <dialog id="textDialog">
+      <form id="textForm" method="dialog" class="text-dialog">
+        <header>
+          <h2 id="textTitle">入力</h2>
+          <button id="textCloseBtn" class="icon-btn" type="button" aria-label="閉じる"><span class="material-symbols-outlined">close</span></button>
+        </header>
+        <label>
+          <span id="textLabel">名前</span>
+          <input id="textInput" name="value" autocomplete="off" />
+        </label>
+        <footer>
+          <button type="button" id="textCancelBtn">キャンセル</button>
+          <button type="submit" id="textSubmitBtn" class="primary">OK</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <section id="viewer" class="viewer hidden" aria-labelledby="viewerTitle">
+      <header>
+        <button id="viewerBackBtn" class="icon-btn" aria-label="戻る" title="戻る"><span class="material-symbols-outlined">arrow_back</span></button>
+        <strong id="viewerTitle"></strong>
+        <nav id="quickNav" hidden aria-label="プレビューを切り替える">
+          <button id="quickPrev" class="icon-btn" aria-label="前の項目" title="前の項目（←）"><span class="material-symbols-outlined">chevron_left</span></button>
+          <span id="quickCount"></span>
+          <button id="quickNext" class="icon-btn" aria-label="次の項目" title="次の項目（→）"><span class="material-symbols-outlined">chevron_right</span></button>
+        </nav>
+        <button id="viewerSaveBtn" class="viewer-save hidden" type="button"><span class="material-symbols-outlined">save</span><span>保存</span></button>
+        <button id="viewerCloseBtn" class="icon-btn" aria-label="閉じる" title="閉じる"><span class="material-symbols-outlined">close</span></button>
+      </header>
+      <div id="viewerBody" class="viewer-body"></div>
+      <footer id="mediaControls" class="media-controls hidden">
+        <div class="media-now">
+          <div>
+            <span id="mediaKind">再生中</span>
+            <strong id="mediaNowTitle"></strong>
+            <small id="mediaNowMeta"></small>
+          </div>
+          <button id="queueToggleBtn" class="icon-btn" title="キュー" aria-label="キュー"><span class="material-symbols-outlined">queue_music</span></button>
+        </div>
+        <div id="mediaQueue" class="media-queue hidden"></div>
+        <div class="media-line">
+          <span id="mediaCurrent">0:00</span>
+          <input id="mediaSeek" type="range" min="0" max="1000" value="0" />
+          <span id="mediaDuration">0:00</span>
+        </div>
+        <div class="media-buttons">
+          <button id="prevMediaBtn" class="icon-btn" aria-label="前へ" title="前へ"><span class="material-symbols-outlined">skip_previous</span></button>
+          <button id="rewindBtn" class="icon-btn" aria-label="10秒戻る" title="10秒戻る"><span class="material-symbols-outlined">replay_10</span></button>
+          <button id="playPauseBtn" class="round-btn" aria-label="再生/一時停止" title="再生/一時停止"><span class="material-symbols-outlined">pause</span></button>
+          <button id="forwardBtn" class="icon-btn" aria-label="10秒進む" title="10秒進む"><span class="material-symbols-outlined">forward_10</span></button>
+          <button id="nextMediaBtn" class="icon-btn" aria-label="次へ" title="次へ"><span class="material-symbols-outlined">skip_next</span></button>
+          <select id="speedSelect" title="速度" aria-label="速度">
+            <option value="0.5">0.5x</option>
+            <option value="0.75">0.75x</option>
+            <option value="1" selected>1x</option>
+            <option value="1.25">1.25x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2x</option>
+          </select>
+          <button id="repeatBtn" class="icon-btn" title="リピート" aria-label="リピート"><span class="material-symbols-outlined">repeat</span></button>
+        </div>
+      </footer>
+    </section>
+
+    <section id="miniPlayer" class="mini-player hidden">
+      <button id="miniPlayBtn" class="icon-btn" aria-label="再生/一時停止" title="再生/一時停止"><span class="material-symbols-outlined">pause</span></button>
+      <div>
+        <strong id="miniTitle"></strong>
+        <span id="miniMeta"></span>
+      </div>
+      <button id="miniOpenBtn" class="icon-btn" aria-label="プレーヤーを開く" title="プレーヤーを開く"><span class="material-symbols-outlined">open_in_full</span></button>
+      <button id="miniCloseBtn" class="icon-btn" aria-label="停止して閉じる" title="停止して閉じる"><span class="material-symbols-outlined">close</span></button>
+    </section>
+
+    <section id="transferTray" class="transfer-tray hidden" aria-live="polite">
+      <header class="transfer-tray-head">
+        <strong id="transferTrayTitle">転送</strong>
+        <div class="transfer-tray-actions">
+          <button type="button" id="transferClearBtn" class="icon-btn" title="完了分を消去" aria-label="完了分を消去"><span class="material-symbols-outlined">done_all</span></button>
+          <button type="button" id="transferTrayToggle" class="icon-btn" title="折りたたむ" aria-label="折りたたむ"><span class="material-symbols-outlined">expand_more</span></button>
+        </div>
+      </header>
+      <div id="transferList" class="transfer-list"></div>
+    </section>
+
+    <div id="dropOverlay" class="drop-overlay hidden"><div class="drop-overlay-card"><span class="material-symbols-outlined">file_download</span><span id="dropOverlayText">ここにドロップして転送</span></div></div>
+
+    <div id="toast" role="status"></div>
+    <script src="/favorites.js?v=20261228-selection"></script>
+    <script src="/app.js?v=20261228-selection" type="module"></script>
+  </body>
+</html>

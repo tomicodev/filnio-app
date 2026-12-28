@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">FILNIO</string>
+    <color name="filnio_icon_background">#F2F5FA</color>
+    <string name="attribution_playback">FILNIO playback</string>
+    <string name="model_action_reset">位置をリセット</string>
+    <string name="model_action_play">アニメ再生</string>
+    <string name="model_action_pause">一時停止</string>
+    <string name="model_status_empty">FILNIOで3Dモデルを開くと、ここに表示されます</string>
+    <string name="model_status_loading">読み込み中…</string>
+    <string name="model_status_restored">前回のモデルを表示中（オフライン可）</string>
+    <string name="model_status_ready">%1$d パーツ / アニメ %2$d 個 / %3$.1f MB   ドラッグで回転・2本指でズーム</string>
+    <string name="model_error_empty">ファイルが空です</string>
+    <string name="model_error_format">3Dモデルのファイル形式を確認してください</string>
+    <string name="model_status_error">読み込めませんでした: %1$s</string>
+</resources>
