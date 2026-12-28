@@ -1,7 +1,7 @@
 // Local folder shortcuts. The server owns the list across app restarts and ports.
 (() => {
   "use strict";
-  let api, openFolder, toast, section, toggle;
+  let api, openFolder, toast, section, toggle, organizer;
   let paths = [];
   let current = "";
   let busy = false;
@@ -45,12 +45,13 @@
   function update(side, path) {
     current = side === "local" && localPath(path) ? path : "";
     if (!toggle) return;
-    const pinned = isPinned(current);
-    toggle.hidden = !current;
+    const remote = organizer.remoteAction();
+    const pinned = remote ? remote.pinned : isPinned(current);
+    toggle.hidden = !current && !remote;
     const add = section.querySelector(".favorite-add");
     if (add) {
-      add.disabled = busy || (!window.filnioFiles?.pickFolders && (!current || isPinned(current)));
-      add.title = window.filnioFiles?.pickFolders ? "フォルダを選んで追加" : "現在のフォルダを追加";
+      add.disabled = busy || (remote ? pinned : !window.filnioFiles?.pickFolders && (!current || isPinned(current)));
+      add.title = !remote && window.filnioFiles?.pickFolders ? "フォルダを選んで追加" : "現在のフォルダを追加";
       add.setAttribute("aria-label",add.title);
     }
     toggle.disabled = busy;
@@ -58,7 +59,8 @@
     toggle.setAttribute("aria-label", "このフォルダを" + label(pinned));
     toggle.setAttribute("aria-pressed", String(pinned));
     for (const item of section.querySelectorAll(".favorite-open")) {
-      const active = key(item.dataset.favorite) === key(current);
+      const active = item.dataset.remotePath ? organizer.isRemoteCurrent(item)
+        : Boolean(current && key(item.dataset.favorite) === key(current));
       item.classList.toggle("active", active);
       if (active) item.setAttribute("aria-current", "location");
       else item.removeAttribute("aria-current");
@@ -72,6 +74,7 @@
     const heading = document.createElement("div");
     heading.className = "side-title";
     heading.textContent = "お気に入り";
+    heading.title = "見出しへドロップすると登録、登録済みのローカルフォルダへドロップするとコピー";
     const nav = document.createElement("nav");
     nav.className = "side-list";
     nav.setAttribute("aria-label", heading.textContent);
@@ -82,7 +85,7 @@
       open.type = "button";
       open.className = "side-item favorite-open";
       open.dataset.favorite = path;
-      open.title = path + "\nドラッグまたは Alt + ↑ / ↓ で順序を変更";
+      open.title = path + "\nここにドロップするとコピー\nドラッグまたは Alt + ↑ / ↓ で順序を変更";
       open.draggable = true;
       open.addEventListener("dragstart",event=>{
         dragging = path;
@@ -143,12 +146,15 @@
     add.type = "button";
     add.append(icon("add"));
     add.onclick = async () => {
+      const remote = organizer.remoteAction();
+      if (remote) return remote.toggle();
       try { await pinFolders(window.filnioFiles?.pickFolders ? await window.filnioFiles.pickFolders() : [current]); }
       catch { toast("フォルダを選択できませんでした",true); }
     };
     heading.append(add);
     section.append(heading, nav);
-    if (!paths.length) {
+    organizer.renderRemote(nav);
+    if (!nav.children.length) {
       const hint = document.createElement("div");
       hint.className = "favorite-hint";
       hint.textContent = "フォルダをここにドラッグ";
@@ -201,7 +207,7 @@
   }
 
   function init(options) {
-    ({api, openFolder, toast} = options);
+    ({api, openFolder, toast, organizer} = options);
     section = document.getElementById("favoriteList");
     toggle = document.getElementById("favoriteToggle");
     section.classList.add("side-section");
@@ -210,6 +216,8 @@
     toggle.type = "button";
     toggle.replaceChildren(icon("star"));
     toggle.onclick = () => {
+      const remote = organizer.remoteAction();
+      if (remote) return remote.toggle();
       if (!current) return;
       if (!ready) return save();
       return save(current, !isPinned(current));
@@ -218,5 +226,7 @@
     return save();
   }
 
-  window.filnioFavorites = {init, update, action, pinFolders, reload:()=>save()};
+  window.filnioFavorites = {init, update, action, pinFolders, reload:()=>save(), refresh:()=>{
+    if (section) {render(); update("local",current);}
+  }};
 })();

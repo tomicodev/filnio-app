@@ -69,6 +69,17 @@ async function remote(protocol,connect,base='/') {
     const destination=path.join(root,protocol);await fs.mkdir(destination,{recursive:true});
     await job(sessionId,'download',[{path:dir+'/moved.bin',type:'file',name:'moved.bin'}],destination);
     assert.deepEqual(await fs.readFile(path.join(destination,'moved.bin')),bytes);
+    const trash={sessionId,parent:dir};
+    await api('/api/delete',{side:'remote',sessionId,path:dir+'/moved.bin',type:'file'});
+    const [saved]=(await api('/api/remote/trash',trash)).entries;
+    assert.equal(saved.name,'moved.bin');
+    await api('/api/mkdir',{side:'remote',sessionId,path:dir,name:'moved.bin'});
+    await assert.rejects(api('/api/remote/trash',{...trash,...saved}));
+    await api('/api/rename',{side:'remote',sessionId,from:dir+'/moved.bin',to:dir+'/occupied'});
+    await api('/api/remote/trash',{...trash,...saved});
+    assert.equal((await api('/api/remote/trash',trash)).entries.length,0);
+    const restored=await fetch(server.url+'/api/remote/raw?sessionId='+sessionId+'&path='+encodeURIComponent(dir+'/moved.bin'));
+    assert.deepEqual(Buffer.from(await restored.arrayBuffer()),bytes);
     await api('/api/delete',{side:'remote',sessionId,path:dir,type:'directory'});
     assert(!(await api('/api/remote/list?sessionId='+sessionId+'&path='+encodeURIComponent(base))).entries.some(e=>e.name===name));
   } finally {await api('/api/disconnect',{sessionId});}

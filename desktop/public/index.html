@@ -10,8 +10,11 @@
     <link rel="stylesheet" href="/library.css?v=20261228-list" />
     <link rel="stylesheet" href="/favorites.css?v=20261228-list" />
     <link rel="stylesheet" href="/deep-search.css" />
+    <link rel="stylesheet" href="/organizer.css" />
     <link rel="stylesheet" href="/batch-rename.css" />
     <link rel="stylesheet" href="/panes.css" />
+    <link rel="stylesheet" href="/local-transfers.css" />
+    <link rel="stylesheet" href="/views.css" />
   </head>
   <body>
     <div class="app" id="app">
@@ -29,6 +32,8 @@
         <button id="homeBtn" class="side-primary"><span class="material-symbols-outlined">home</span><span>ホーム</span></button>
 
         <section id="favoriteList" class="side-section" hidden></section>
+        <section id="savedSearches" class="side-section" hidden></section>
+        <section id="tagList" class="side-section" hidden></section>
         <section class="side-section">
           <div class="side-title">場所</div>
           <nav id="locationList" class="side-list"></nav>
@@ -58,7 +63,6 @@
           <div class="toolbar-spacer"></div>
           <div class="search-wrap">
             <span class="material-symbols-outlined">search</span>
-            <datalist id="fileCommands"><option value=">名前変更"></option><option value=">転送履歴"></option><option value=">分割表示"></option></datalist>
             <input id="searchInput" type="search" placeholder="名前で検索 / > で操作" aria-label="このフォルダ内を検索" />
             <button id="searchClearBtn" class="icon-btn hidden" aria-label="検索を解除"><span class="material-symbols-outlined">close</span></button>
             <button id="deepSearchBtn" type="button" aria-haspopup="dialog" aria-label="サブフォルダを含めて検索" hidden>配下も検索</button>
@@ -123,7 +127,7 @@
               <button type="button" class="head-cell" data-sort="kind">種類<span class="sort-arrow material-symbols-outlined"></span></button>
             </div>
             <div id="fileRows" class="file-list" tabindex="-1"></div>
-            <div id="paneActions" hidden><span></span><button id="paneCopy" type="button" disabled>コピー</button><button id="paneMove" type="button" disabled>移動</button></div>
+            <div id="paneActions" hidden><span></span><button id="paneCompare" type="button" disabled>差分を比較</button><button id="paneCopy" type="button" disabled>コピー</button><button id="paneMove" type="button" disabled>移動</button></div>
             <footer class="statusbar" id="statusbar" role="status" aria-atomic="true"></footer>
           </section>
           <aside id="previewPane" class="preview-pane" aria-label="プレビュー"></aside>
@@ -136,6 +140,7 @@
     <dialog id="deepSearchDialog" aria-labelledby="deepSearchTitle">
       <header>
         <h2 id="deepSearchTitle">名前で検索</h2>
+        <button type="button" id="deepSearchSave" aria-pressed="false">検索を保存</button>
         <button id="deepSearchClose" type="button" class="icon-btn" aria-label="検索を閉じる"><span class="material-symbols-outlined">close</span></button>
       </header>
       <div id="deepSearchPath"></div>
@@ -195,6 +200,10 @@
     <section id="appearancePanel" popover aria-labelledby="appearanceHeading">
       <header><h2 id="appearanceHeading">表示オプション</h2><button type="button" id="appearanceReset">標準に戻す</button></header>
       <div class="folder-options">
+        <label>表示<select id="viewModeSelect">
+          <option value="list">リスト</option><option value="grid">グリッド</option>
+          <option value="columns">カラム</option><option value="gallery">ギャラリー</option>
+        </select></label>
         <label>種類<select id="typeFilter" aria-label="ファイルの種類"><option value="all">すべて</option><option value="folders">フォルダ</option><option value="images">画像</option><option value="videos">動画</option><option value="audio">音声</option><option value="documents">文書</option><option value="archives">圧縮ファイル</option></select></label>
         <label>並べ替え<select id="folderSort" aria-label="並べ替え">
           <option value="name-asc">名前 A → Z</option><option value="name-desc">名前 Z → A</option>
@@ -204,6 +213,14 @@
           <option value="accessed-desc">最終アクセスが新しい順</option><option value="accessed-asc">最終アクセスが古い順</option>
           <option value="size-desc">サイズが大きい順</option><option value="size-asc">サイズが小さい順</option>
           <option value="kind-asc">種類 A → Z</option><option value="kind-desc">種類 Z → A</option>
+        </select></label>
+        <label>グループ<select id="folderGroup">
+          <option value="none">なし</option><option value="kind">種類</option>
+          <option value="modified">更新日</option><option value="added">追加日</option>
+          <option value="created">作成日</option><option value="size">サイズ</option>
+        </select></label>
+        <label title="名前順と種類順に適用">フォルダ優先<select id="foldersFirst">
+          <option value="1">名前・種類順で優先</option><option value="0">優先しない</option>
         </select></label>
         <button type="button" id="resetFiltersBtn" class="hidden">絞り込みを解除</button>
       </div>
@@ -288,6 +305,7 @@
           <span>Space / Esc</span><span>プレビューを開く・閉じる。開いたまま矢印キーで前後の項目へ</span>
           <span>F6</span><span>左右に分割 / 反対側にフォーカスを移す</span>
           <span>Ctrl・⌘ + Shift + F</span><span>サブフォルダを含めて検索</span>
+          <span>Ctrl / ⌘ + Shift + P</span><span>操作を検索。検索欄に「&gt;」でも開きます</span>
           <span>複数選択で F2 / MacのReturn</span><span>一括で名前を変更</span>
           <span>F5 / Ctrl・⌘ + R</span><span>フォルダを更新</span>
           <span>Alt + ← → / ⌘[ ]</span><span>履歴を戻る・進む。横スワイプとマウスの戻る・進むにも対応</span>

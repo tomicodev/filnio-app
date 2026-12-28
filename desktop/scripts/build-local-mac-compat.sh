@@ -68,7 +68,7 @@ isolated() {
 # Copy only build inputs. In particular, keep an existing node_modules,
 # release, npm configuration and any local connection data out of the build.
 mkdir "$work/desktop/scripts" "$work/desktop/build"
-cp package.json package-lock.json app-server.js archives.js media-addon.js \
+cp package.json package-lock.json app-server.js search-worker.js archives.js media-addon.js \
   managed-storage.js macos-storage.js "$work/desktop/"
 cp -R public "$work/desktop/"
 cp -R build/icon.icns build/licenses "$work/desktop/build/"

@@ -1,5 +1,7 @@
 // Launch a candidate with a disposable profile and exercise its actual renderer.
 import {acceptPanes} from "./accept-panes.mjs";
+import {acceptViews} from "./test-views.mjs";
+import {acceptLibrary} from "./accept-library.mjs";
 import {acceptOrganize} from "./accept-organize.mjs";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
@@ -435,6 +437,8 @@ try {
   await wait(()=>evaluate("!document.querySelector('#workspace').classList.contains('hidden')"),"resume from Home");
   console.log("PASS packaged launch, Downloads, file list, text preview, return to folder");
   await acceptOrganize({evaluate,call,wait,capture,downloads,button,home});
+  await acceptLibrary({evaluate,call,wait,capture,downloads,button,home});
+  await acceptViews({evaluate,wait,capture,downloads,button,home});
   await acceptPanes({evaluate,call,wait,capture,downloads,button});
   await evaluate("document.querySelector('#appearanceReset').click();document.querySelector('#searchInput').value=''");
   // Reload with a private listing. The simulated providers never connect to any real host.

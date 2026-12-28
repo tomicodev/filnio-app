@@ -44,8 +44,8 @@ trap 'exit 1' INT HUP TERM
 # All build products are inside a private workspace, with normal executable modes.
 umask 022
 mkdir "$work/home" "$work/tmp" "$work/node" "$work/desktop" "$work/storage-engine"
-cp package.json package-lock.json main.js server.js app-server.js archives.js file-input.cjs \
-  media-addon.js managed-storage.js managed-storage.ps1 macos-storage.js "$work/desktop/"
+cp package.json package-lock.json main.js server.js app-server.js search-worker.js archives.js file-input.cjs \
+  media-addon.js managed-storage.js managed-storage.ps1 file-metadata.ps1 macos-storage.js "$work/desktop/"
 cp -R build public "$work/desktop/"
 mkdir "$work/desktop/scripts" "$work/storage-engine/macos"
 cp scripts/file-metadata.m scripts/check-mac-storage.sh "$work/desktop/scripts/"

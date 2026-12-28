@@ -1,8 +1,10 @@
+import {compareFolders,prepareLocal,enqueueLocal} from "./local-transfers.js";
+
 // A second, same-origin workspace owns its own selection, history, tabs and connection.
 // Only the parent creates frames. Neither credentials nor file paths go into frame URLs.
 export function installPanes(ctx) {
   const {state,nodes,api,loadPane,setSidebar,selectedEntries,captureView,toast,askConfirm,
-    startTransfer,joinTargetPath,uniquePasteName,updateSelectionStatus,renderPreviewPane} = ctx;
+    startTransfer,updateSelectionStatus,renderPreviewPane} = ctx;
   const root = document.documentElement;
   const toggle = document.getElementById("splitToggle");
   const hostFrame = window.frameElement;
@@ -10,6 +12,7 @@ export function installPanes(ctx) {
   const actions = document.getElementById("paneActions");
   const copy = document.getElementById("paneCopy"), move = document.getElementById("paneMove");
   const swap = document.getElementById("paneSwap");
+  const compare = document.getElementById("paneCompare");
   let pair, peer, frame, divider, wasOpen, previous, target, timeout;
   const own = {state, sync, refresh, receive, focus, changedClip, present, occupied, startTransfer,
     connect, go: path => loadPane(path,{side:"local"}), activate, reloadFavorites:()=>window.filnioFavorites.reload()};
@@ -47,6 +50,9 @@ export function installPanes(ctx) {
     actions.hidden = !active;
     if (!active) { activate(false); return; }
     const side = direction(), destination = peer.state.current;
+    compare.disabled = !present() || !peer.present() || pair.busy || state.current.side!=="local" ||
+      destination.side!=="local" || state.current.path===destination.path;
+    compare.title = "この側から"+side+"側へ差分をコピー";
     swap.title = ["上","下"].includes(side) ? "上下を入れ替える" : "左右を入れ替える";
     swap.setAttribute("aria-label",swap.title);
     const available = present() && peer.present() && !pair.busy && state.selected.size > 0 &&
@@ -58,7 +64,8 @@ export function installPanes(ctx) {
       control.title = !peer.present() ? side + "側のフォルダを開いてください" :
         side + "の「" + destination.path + "」へ" + verb;
     }
-    actions.querySelector("span").textContent = pair.busy ? "処理中…" :
+    const pending = pair.pending && state.transfers.get(pair.pending);
+    actions.querySelector("span").textContent = pair.busy || (pending && ["running","queued"].includes(pending.status)) ? "処理中…" :
       !present() || !peer.present() ? "両側にフォルダを開いてください" :
       destination.side === "remote" && state.current.side === "remote" ? "サーバー間の直接転送はできません" :
       destination.side === "local" && state.current.side === "local" && destination.path === state.current.path
@@ -141,7 +148,7 @@ export function installPanes(ctx) {
   async function close() {
     if (!pair) return;
     if (pair.busy || own.occupied() || peer.occupied()) return toast("処理や編集中の操作を終えてから閉じてください");
-    if (peer.state.sessionId && [...state.transfers.values()].some(job=>["running","queued"].includes(job.status))) {
+    if (peer.state.sessionId && [...state.transfers.values()].some(job=>job.direction!=="local" && ["running","queued"].includes(job.status))) {
       return toast("転送が完了してから閉じてください");
     }
     if (peer.state.sessionId) {
@@ -210,7 +217,7 @@ export function installPanes(ctx) {
   }
 
   // A transfer is bound to the source, destination and sessions visible at confirmation.
-  // Cross-pane copy never merges a same-name directory. A move never renames on conflict.
+  // Cross-pane transfers never merge or overwrite an existing item.
   async function receive(source,items,mode,tray,subfolder) {
     if (!items.length || !pair || source!==peer || pair.busy) return;
     if (!present() || !source.present() || occupied() || source.occupied()) return toast("両側のフォルダを確認してください");
@@ -235,21 +242,15 @@ export function installPanes(ctx) {
     const originFolder = origin.current;
     const current = () => pair===group && state.current===dest && origin.current===originFolder &&
       origin.sessionId===sourceSession && state.sessionId===destSession && present() && source.present();
-    const batch = items.map(({name,path,type})=>({name,path,type}));
+    let batch = items.map(({name,path,type})=>({name,path,type}));
     group.busy = true;
     update();
-    let done = 0;
     try {
       let extra = "";
       if (local) {
-        const listing = await api("/api/local/list?"+new URLSearchParams({path:destPath}));
-        const names = new Set(listing.entries.map(file=>file.name));
-        const conflicts = batch.filter(e=>names.has(e.name));
-        if (conflicts.length && moving) throw Error("同名の項目が" + conflicts.length + "件あります。「" + conflicts[0].name + "」を確認してください。");
-        for (const e of batch) {
-          if (!names.has(e.name)) names.add(e.name);
-          else e.newName = uniquePasteName(e.name,names);
-        }
+        batch = await prepareLocal(api,batch,destPath,moving);
+        if (!batch?.length) return;
+        const conflicts = batch.filter(e=>e.newName);
         if (conflicts.length) extra = "\n\n同名の " + conflicts.length + " 件は別名で保存します。\n" +
           conflicts.slice(0,3).map(e=>e.name+" → "+e.newName).join("\n");
       }
@@ -262,13 +263,9 @@ export function installPanes(ctx) {
       if (!await askConfirm({title:batch.length+"件を"+verb, message:details,confirmLabel:verb})) return;
       if (!current() || source.occupied() || (tray && state.clipboard!==tray)) return toast("場所が変わったため中止しました",true);
       if (local) {
-        for (const item of batch) {
-          await api(moving?"/api/move":"/api/copy",{method:"POST",headers:{"Content-Type":"application/json"},
-            body:JSON.stringify({side:"local",from:item.path,to:joinTargetPath(destPath,item.newName||item.name),type:item.type})});
-          done++;
-          if (tray) tray.items.shift();
-        }
-        toast(done+"件を"+verb+"しました");
+        const result = await enqueueLocal(api,batch,destPath,moving);
+        group.pending = result.jobId;
+        if (!state.transfers.has(result.jobId)) state.transfers.set(result.jobId,result.job);
       } else {
         const upload = dest.side==="remote";
         if (!await (upload ? startTransfer : source.startTransfer)({
@@ -276,15 +273,16 @@ export function installPanes(ctx) {
         })) return;
       }
       if (tray && state.clipboard===tray) {
-        const empty = {items:[],mode:""};
-        changedClip(empty);
-        source.changedClip(empty);
+        const accepted = new Set(batch.map(item=>item.path));
+        const rest = tray.items.filter(item=>!accepted.has(item.path));
+        const next = rest.length ? {...tray,items:rest} : {items:[],mode:""};
+        changedClip(next);
+        source.changedClip(next);
       }
     } catch (error) {
       const message = /EXDEV/.test(error.message) ? "別のドライブです。コピー後に内容を確認してください。" : error.message;
-      toast((done ? done+"件が完了。残りは中止しました。 " : "")+message,true);
+      toast(message,true);
     } finally {
-      if (local && done) await Promise.allSettled([refresh(),moving ? source.refresh() : null]);
       group.busy = false;
       update();
     }
@@ -342,6 +340,12 @@ export function installPanes(ctx) {
   };
   copy.onclick = ()=>peer?.receive(own,selectedEntries(),"copy");
   move.onclick = ()=>peer?.receive(own,selectedEntries(),"move");
+  compare.onclick = ()=>{
+    if (!pair || compare.disabled || occupied() || peer.occupied()) return;
+    const source = state.current, destination = peer.state.current, group = pair;
+    void compareFolders(api,source.path,destination.path,()=>pair===group && source===state.current &&
+      destination===peer.state.current && present() && peer.present() && !peer.occupied(),toast);
+  };
   return {
     child, update, shareClip, passPaste, toggleSplit, menu,
     ready:()=>child && hostFrame.attachPane?.(own),

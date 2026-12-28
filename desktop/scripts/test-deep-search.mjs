@@ -4,13 +4,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
+import {searchDirectory} from "../search-worker.js";
 import {startFILNIOServer} from "../app-server.js";
 
 const home = await fs.mkdtemp(path.join(os.tmpdir(),"filnio-search-"));
 process.env.HOME = process.env.USERPROFILE = home;
 const root = path.join(home,"media");
 const nested = path.join(root,"日本語","2026","raw");
-const api = await startFILNIOServer({host:"127.0.0.1",port:0});
+const api = await startFILNIOServer({searchRunner:searchDirectory,host:"127.0.0.1",port:0});
 const request = (body,signal) => fetch(api.url + "/api/local/search",{
   method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body),signal
 });
@@ -43,6 +44,14 @@ try {
     if (String(file).startsWith(root + path.sep)) reads++;
     return readFile(file,...rest);
   };
+  const isolated = await startFILNIOServer({host:"127.0.0.1",port:0});
+  try {
+    const query = await fetch(isolated.url + "/api/local/search",{
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:root,query:"clip"})});
+    const report = (await query.text()).trim().split("\n").map(line=>JSON.parse(line)).at(-1);
+    assert.equal(report.matched,3);
+    assert(report.done && !report.error);
+  } finally {await isolated.close();}
   const tree = await read({path:root,query:"  cLip "});
   assert.equal(tree.matched,3);
   assert.equal(tree.entries.length,3);

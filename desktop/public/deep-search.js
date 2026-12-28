@@ -1,7 +1,7 @@
 // Keep recursive results separate from the folder model. Clipboard operations,
 // history and the folder's own filter continue to address their original paths.
 export function installDeepSearch({
-  state, nodes, fileGlyph, loadPane, resetSearch, renderRows, toggleSelection, entryKey, openEntry, toast
+  state, nodes, fileGlyph, loadPane, resetSearch, renderRows, toggleSelection, entryKey, openEntry, toast, organizer
 }) {
   const get = id => document.getElementById("deepSearch" + id);
   const extend = get("Extend");
@@ -9,6 +9,30 @@ export function installDeepSearch({
   const here = get("Here"), tree = get("Tree"), stop = get("Stop");
   const status = get("Status"), results = get("Results");
   let folder, active, timer, recursive = true;
+  const save = get("Save");
+  const criteria = () => ({kind:"search",path:folder.path,query:input.value.trim(),recursive});
+  let refreshTimer, stopped = false;
+  function updateSave() {
+    if (!folder) return;
+    const saved = organizer.isSaved(criteria());
+    save.disabled = !input.value.trim();
+    save.setAttribute("aria-pressed",String(saved));
+    save.textContent = saved ? "保存を解除" : "検索を保存";
+    save.title = saved ? "保存した検索は表示中に自動更新します" : "検索条件を左側に保存";
+    clearTimeout(refreshTimer);
+    if (saved && dialog.open && !stopped) {
+      refreshTimer = setTimeout(()=>{
+        if (!active && !document.hidden && !results.contains(document.activeElement)) search();
+        else updateSave();
+      },30000);
+    }
+  }
+  save.addEventListener("click",async()=>{
+    const item = criteria();
+    save.disabled = true;
+    await organizer.edit({...item,remove:organizer.isSaved(item)});
+    updateSave();
+  });
   const modified = new Intl.DateTimeFormat(undefined,{dateStyle:"short",timeStyle:"short"});
 
   function cancel() {
@@ -33,7 +57,7 @@ export function installDeepSearch({
     if (request !== state.paneRequest || state.current.side !== "local" || state.current.path !== hit.parent) return;
     const entry = state.current.entries.find(item=>item.path === hit.path && item.type === hit.type);
     if (!entry) return toast("項目が移動または削除されています",true);
-    if (state.query || state.typeFilter !== "all") {
+    if (state.query || state.typeFilter !== "all" || state.tagFilters.length) {
       resetSearch();
       renderRows();
     }
@@ -127,6 +151,8 @@ export function installDeepSearch({
 
   function search(delay = 0, extended = false) {
     cancel();
+    stopped = false;
+    updateSave();
     extend.hidden = true;
     results.replaceChildren();
     const query = input.value.trim();
@@ -149,20 +175,20 @@ export function installDeepSearch({
     search();
   }
 
-  function show() {
+  function show(saved) {
     if (state.current.side !== "local" || state.openingFolder || dialog.open) return;
     folder = state.current;
     get("Path").textContent = get("Path").title = folder.path;
-    input.value = nodes.searchInput.value.startsWith(">") ? "" : nodes.searchInput.value;
+    input.value = saved?.query ?? nodes.searchInput.value;
     dialog.showModal();
     input.select();
-    setScope(true);
+    setScope(saved?.recursive ?? true);
   }
 
   button.title = "サブフォルダを含めて検索　" + (/Mac/.test(navigator.platform) ? "⌘⇧F" : "Ctrl+Shift+F");
-  button.addEventListener("click",show);
+  button.addEventListener("click",()=>show());
   extend.addEventListener("click",()=>search(0,true));
-  dialog.addEventListener("close",()=>{ if (!dialog.open) cancel(); });
+  dialog.addEventListener("close",()=>{ if (!dialog.open) {clearTimeout(refreshTimer); cancel();} });
   get("Close").addEventListener("click",close);
   get("Form").addEventListener("submit",event=>{ event.preventDefault(); search(); });
   input.addEventListener("input",event=>{ if (!event.isComposing) search(300); else cancel(); });
@@ -170,6 +196,8 @@ export function installDeepSearch({
   here.addEventListener("click",()=>setScope(false));
   tree.addEventListener("click",()=>setScope(true));
   stop.addEventListener("click",()=>{
+    stopped = true;
+    clearTimeout(refreshTimer);
     cancel();
     status.textContent = "中止しました · " + results.childElementCount + "件";
     input.focus();
@@ -181,8 +209,10 @@ export function installDeepSearch({
     event.preventDefault();
     show();
   });
-  return () => {
+  const update = () => {
     button.hidden = state.current.side !== "local";
     if (dialog.open && state.current !== folder) close();
   };
+  update.openSaved = show;
+  return update;
 }

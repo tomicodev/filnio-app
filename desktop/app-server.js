@@ -3,7 +3,7 @@ import { pipeline } from "node:stream/promises";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import { createReadStream, createWriteStream } from "node:fs";
-import { spawn, execFile } from "node:child_process";
+import { fork, spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
@@ -14,14 +14,22 @@ import express from "express";
 import multer from "multer";
 import SftpClient from "ssh2-sftp-client";
 import { Client as FtpClient } from "basic-ftp";
-import { archiveTool, extractArchive, setArchiveTool } from "./archives.js";
+import { archiveTool, createArchive, extractArchive, setArchiveTool } from "./archives.js";
 import { findFfmpeg, packageManager } from "./media-addon.js";
 import { createManagedStorage } from "./managed-storage.js";
 
 const __dirnameFromImport = path.dirname(fileURLToPath(import.meta.url));
 
 // Only inspect directory metadata. Reading file contents can hydrate cloud files.
-async function annotateDirectory(target, entries) {
+// Only explicit OS/provider reports count as sync evidence. In particular,
+// "pinned", resident data and an empty transfer queue do not prove upload.
+export function transferState(bits) {
+  if (!Number.isInteger(bits) || bits<=0) return "";
+  for (const [flag,key] of [[16,"error"],[256,"excluded"],[128,"warning"],[8,"paused"],[4,"syncing"],[1,"upload"],[2,"download"],[32,"fetching"],[512,"pending"]])
+    if (bits & flag) return key;
+  return "";
+}
+async function annotateDirectory(target, entries, volumeLabels) {
   const options = { timeout: 3500, windowsHide: true, maxBuffer: 16 * 1024 * 1024 };
   if (!entries.length) return;
   try {
@@ -31,29 +39,33 @@ async function annotateDirectory(target, entries) {
         : path.join(__dirnameFromImport, __dirnameFromImport.endsWith("/Contents/Resources/desktop")
           ? "../../MacOS" : "nas-build", "filnio-metadata");
       const {stdout} = await promisify(execFile)(helper, [target], options);
-      const metadata = new Map(JSON.parse(stdout).map(([name,added,offline]) => [name,{added,offline}]));
+      const metadata = new Map(JSON.parse(stdout).map(([name,added,offline,sync]) => [name,{added,offline,sync}]));
       for (const entry of entries) {
         const info = metadata.get(entry.name);
         if (!info) continue;
         if (info.added) entry.addedAt = new Date(info.added).toISOString();
+        if (info.sync) {
+          entry.providerManaged=true;
+          entry.providerSync=info.sync;
+        }
         if (info.offline) {
           entry.providerManaged = true;
           entry.providerState = "online";
         } else if (entry.providerManaged && entry.type === "file") entry.providerState = "resident";
       }
     } else if (process.platform === "win32" && entries.some(e => e.providerManaged)) {
-      // An ordinary DriveFS attribute set is not proof of offline availability.
-      const command = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; ' +
-        '$info=[IO.DirectoryInfo]::new($env:FILNIO_LIST_PATH); ' +
-        '$items=foreach($item in $info.EnumerateFileSystemInfos()){[pscustomobject]@{name=$item.Name;flags=[int]$item.Attributes}}; ' +
-        'ConvertTo-Json -InputObject @($items) -Compress';
+      const google=/google drive/i.test(volumeLabels?.get(path.parse(target).root.slice(0,2).toUpperCase()) || "");
+      const command=await fs.readFile(path.join(__dirnameFromImport,"file-metadata.ps1"),"utf8");
       const {stdout} = await promisify(execFile)("powershell.exe", ["-NoProfile","-NonInteractive","-Command",command],
-        {...options, env:{...process.env, FILNIO_LIST_PATH:target}});
-      const attrs = new Map(JSON.parse(stdout.replace(/^\uFEFF/,"")).map(item => [item.name,item.flags]));
+        {...options,timeout:5500, env:{...process.env,FILNIO_PROVIDER:google?"google":"",FILNIO_LIST_PATH:target}});
+      const attrs = new Map(JSON.parse(stdout.replace(/^\uFEFF/,"")).map(item => [item.name,item]));
       for (const entry of entries) {
-        const flags = attrs.get(entry.name);
-        if (!entry.providerManaged || !(flags >= 0)) continue;
+        const meta = attrs.get(entry.name);
+        if (!entry.providerManaged || !meta) continue;
+        const {flags,overlay,status,sync}=meta;
+        entry.providerSync=sync || transferState(status);
         if (flags & (0x1000 | 0x40000 | 0x400000)) entry.providerState = "online";
+        else if (overlay) entry.providerState=overlay;
         else if (flags & 0x80000) entry.providerState = "keep";
       }
     }
@@ -109,6 +121,7 @@ export function createFILNIOServer({
   accessToken = "",
   credentialCipher = null,
   installMediaAddon = null,
+  searchRunner = null,
   selectArchiveTool = null,
   setupManagedNAS = null,
   enforceLoopbackHost = false,
@@ -660,6 +673,7 @@ export function createFILNIOServer({
       if (error.code !== "ENOENT") throw error;
     }
     await fs.rename(source, destination);
+    await retargetOrganizer(source,destination);
   }
 
   function expandHome(inputPath) {
@@ -1188,6 +1202,8 @@ export function createFILNIOServer({
       id: job.id,
       direction: job.direction,
       move: job.move,
+      queueIndex: job.status === "queued" ? transferQueue.indexOf(job.id) : -1,
+      retryable: job.direction === "local" && ["error","canceled"].includes(job.status) && job.doneCount < job.items.length,
       status: job.status,
       phase: job.phase,
       label: job.label,
@@ -1197,7 +1213,7 @@ export function createFILNIOServer({
       fileCount: job.fileCount ?? job.files?.length ?? job.items.length,
       doneCount: job.doneCount,
       currentName: job.currentName || "",
-      percent: total > 0
+      percent: job.direction === "local" ? Math.round(100 * job.doneCount / job.items.length) : total > 0
         ? Math.min(100, Math.round((transferred / total) * 100))
         : (job.status === "completed" ? 100 : 0),
       error: job.error || null,
@@ -1437,6 +1453,56 @@ export function createFILNIOServer({
     }
   }
 
+  function notifyQueueOrder() {
+    for (const id of transferQueue) emitJob(transfers.get(id),true);
+  }
+
+  // Serialise local jobs through the same worker and event stream as uploads.
+  // A stop is honoured between top-level items, never halfway through a move.
+  async function runLocalJob(job) {
+    job.status = "running";
+    try {
+      while (job.doneCount < job.items.length) {
+        job.abort.signal.throwIfAborted();
+        const item = job.items[job.doneCount];
+        job.currentName = path.basename(item.from);
+        emitJob(job);
+        const stat = await fs.lstat(item.from);
+        if (localStamp(stat) !== item.stamp) throw Error("転送元が変更されました。選び直してください。");
+        if (item.relative) await ensureSyncParent(job.destinationDir,item.relative);
+        await requireLocalSpace(item.to);
+        job.abort.signal.throwIfAborted();
+        if (job.move) await moveLocal(item.from,item.to);
+        else await fs.cp(item.from,item.to,{
+          recursive:stat.isDirectory(),force:false,errorOnExist:true,preserveTimestamps:true,verbatimSymlinks:true,
+          mode:fsSync.constants.COPYFILE_EXCL
+        });
+        job.doneCount++;
+      }
+      job.status = "completed";
+      job.currentName = "";
+    } catch (error) {
+      job.status = job.abort.signal.aborted ? "canceled" : "error";
+      job.error = job.status === "canceled" ? null : error.code === "EXDEV"
+        ? "別ドライブへの移動はできません。コピーして内容を確認してください。" : error.message;
+    } finally {
+      emitJob(job,true);
+    }
+  }
+  function localStamp(stat) {
+    return [stat.dev,stat.ino,stat.size,stat.mtimeMs,stat.birthtimeMs].join("/");
+  }
+  // A comparison may create missing subfolders, but never follow an existing
+  // link in the destination tree or merge/replace a pre-existing file.
+  async function ensureSyncParent(root,relative) {
+    let dir = root;
+    for (const name of relative.split(path.sep).slice(0,-1)) {
+      dir = path.join(dir,name);
+      try { await fs.mkdir(dir); } catch (err) { if (err.code !== "EEXIST") throw err; }
+      if (!(await fs.lstat(dir)).isDirectory()) throw Error("転送先フォルダが変更されました。");
+    }
+  }
+
   async function pumpTransferQueue() {
     if (transferWorkerActive) return;
     transferWorkerActive = true;
@@ -1444,12 +1510,14 @@ export function createFILNIOServer({
       while (transferQueue.length) {
         const job = transfers.get(transferQueue.shift());
         if (!job) continue;
+        notifyQueueOrder();
         if (job.status === "canceled" || job.abort.signal.aborted) {
           job.status = "canceled";
           emitJob(job, true);
           continue;
         }
-        await runTransferJob(job);
+        if (job.direction === "local") await runLocalJob(job);
+        else await runTransferJob(job);
       }
     } finally {
       transferWorkerActive = false;
@@ -1834,6 +1902,92 @@ export function createFILNIOServer({
     res.json({ok:true});
   });
 
+  // Store references and labels in the user's profile, never in the managed folder.
+  // Apply one edit at a time so panes cannot overwrite one another's collections.
+  const organizerFile = path.join(os.homedir(), ".filnio", "organizer.json");
+  let organizerWrites = Promise.resolve();
+  async function retargetOrganizer(source, destination) {
+    const under = p => p===source || p.startsWith(source + path.sep);
+    const updated = p => !under(p) ? p : destination ? destination + p.slice(source.length) : "";
+    try {
+      await editOrganizer(data=>{
+        if (!data.tags.some(t=>t.paths.some(under)) && !data.searches.some(s=>under(s.path))) return false;
+        for (const t of data.tags) t.paths = [...new Set(t.paths.map(updated).filter(Boolean))];
+        data.tags = data.tags.filter(t=>t.paths.length);
+        if (destination) for (const search of data.searches) search.path = updated(search.path);
+      });
+    } catch { /* The filesystem operation already succeeded. Never retry it on a metadata error. */ }
+  }
+  const validText = (s,n=4096) => typeof s === "string" && s.length <= n && !s.includes("\0");
+  const validPath = p => validText(p) && path.isAbsolute(p);
+  const validLabel = name => validText(name,36) && !!name.trim() && !/[\x00-\x1f]/.test(name);
+  async function readOrganizer() {
+    try {
+      const data = JSON.parse(await fs.readFile(organizerFile,"utf8"));
+      if (!Array.isArray(data.searches) || !Array.isArray(data.remote) || !Array.isArray(data.tags))
+        throw Error("Invalid organizer");
+      return data;
+    } catch (error) {
+      if (error.code === "ENOENT") return {searches:[],remote:[],tags:[]};
+      throw error;
+    }
+  }
+  function editOrganizer(edit) {
+    const pending = organizerWrites.then(async()=>{
+      const data = await readOrganizer();
+      if (edit(data) === false) return data;
+      await fs.mkdir(path.dirname(organizerFile),{recursive:true,mode:0o700});
+      const temp = organizerFile + "." + crypto.randomUUID();
+      try {
+        await fs.writeFile(temp,JSON.stringify(data),{flag:"wx",mode:0o600});
+        await fs.rename(temp,organizerFile);
+      } finally { await fs.rm(temp,{force:true}); }
+      return data;
+    });
+    organizerWrites = pending.catch(()=>{});
+    return pending;
+  }
+  app.get("/api/organizer",async (_req,res)=>{
+    try { await organizerWrites; res.set("Cache-Control","no-store").json(await readOrganizer()); }
+    catch { res.status(500).json({error:"保存した整理情報を読み込めません。"}); }
+  });
+  app.post("/api/organizer",async (req,res)=>{
+    const {kind,remove=false,query,recursive,path:folder,serverId="",configHost="",remoteLabel="",paths,add,drop} = req.body || {};
+    if (typeof remove !== "boolean") return res.sendStatus(400);
+    let apply;
+    if (kind === "search" && validPath(folder) && validText(query,255) && query.trim() && typeof recursive === "boolean") {
+      apply = data => {
+        data.searches = data.searches.filter(s=>s.path!==folder || s.query!==query || s.recursive!==recursive);
+        if (!remove) data.searches.unshift({path:folder,query,recursive});
+      };
+    } else if (kind === "remote" && validText(folder) && folder.startsWith("/") &&
+        [serverId,configHost,remoteLabel].every(s=>validText(s,1024)) && !!serverId !== !!configHost) {
+      apply = data => {
+        data.remote = data.remote.filter(r=>r.serverId!==serverId || r.configHost!==configHost || r.path!==folder);
+        if (!remove) data.remote.unshift({side:"remote",serverId,configHost,remoteLabel,path:folder});
+      };
+    } else if (kind === "tags" && Array.isArray(paths) && paths.length && paths.every(validPath) &&
+        Array.isArray(add) && add.every(t=>validLabel(t?.name) && Number.isInteger(t.color) && t.color>=0 && t.color<7) &&
+        Array.isArray(drop) && drop.every(validLabel)) {
+      apply = data => {
+        const selected = new Set(paths);
+        for (const tag of data.tags) {
+          if (drop.includes(tag.name)) tag.paths = tag.paths.filter(p=>!selected.has(p));
+        }
+        for (const {name,color} of add) {
+          let tag = data.tags.find(t=>t.name===name);
+          if (!tag) { tag = {name,color,paths:[]}; data.tags.push(tag); }
+          tag.color = color;
+          tag.paths = [...new Set([...tag.paths,...selected])];
+        }
+        data.tags = data.tags.filter(tag=>tag.paths.length);
+      };
+    }
+    if (!apply) return res.status(400).json({error:"整理する項目と名前を確認してください。"});
+    try { res.json(await editOrganizer(apply)); }
+    catch { res.status(500).json({error:"整理情報を保存できません。"}); }
+  });
+
   const favoritesFile = path.join(os.homedir(), ".filnio", "favorites.json");
   let favoriteWrites = Promise.resolve();
   async function readFavorites() {
@@ -1905,7 +2059,7 @@ export function createFILNIOServer({
     try { res.json(await readAppearance()); } catch { res.status(500).json({error:"表示設定を読み込めません。"}); }
   });
   app.post("/api/appearance", async (req,res) => {
-    const limits = {font:[12,22],row:[36,76],tile:[96,256],sidebarW:[200,400],previewW:[240,480]};
+    const limits = {font:[12,22],row:[36,76],tile:[96,256],sidebarW:[200,400],previewW:[240,480],foldersFirst:[0,1],groupBy:[0,5],fileView:[0,3]};
     const sort = req.body?.folderSort;
     if (sort && (typeof sort.path !== "string" || !path.isAbsolute(sort.path) ||
         !["name","modified","added","created","accessed","size","kind"].includes(sort.key) ||
@@ -1946,6 +2100,10 @@ export function createFILNIOServer({
     } catch(error) { res.status(400).json({error:error.message}); }
   });
 
+  app.post("/api/local/archive", async (req,res)=>{
+    try { res.json(await createArchive(req.body.paths,req.body.name)); }
+    catch (error) { res.status(400).json({error:error.message}); }
+  });
   app.post("/api/local/extract", async (req,res) => {
     try { res.json(await extractArchive(req.body.path)); }
     catch (error) { res.status(400).json({error:error.message}); }
@@ -1991,108 +2149,54 @@ export function createFILNIOServer({
       return res.status(400).json({error:"検索するフォルダと名前を確認してください。"});
     }
     const base = localTarget(root);
-    const fold = name => name.normalize("NFC").toLowerCase();
-    const needle = fold(query.trim());
-    const start = Date.now();
-    // Bound the live frontier rather than permanently excluding children after a
-    // fixed number of *visited* directories. Release processed path references.
-    // Visit nearby folders first so a deep, slow cloud branch cannot hide its siblings.
-    const pending = [base];
-    let head = 0;
-    const budget = extended ? {ms:180000,items:1000000,hits:2000,folders:100000}
-                            : {ms:60000,items:200000,hits:500,folders:50000};
-    let busyTree = false;
-    let batch = [], scanned = 0, matched = 0, skipped = 0, lastUpdate = 0;
-    let limit = "";
+    const args = {base,query,recursive,extended};
+    if (searchRunner) return searchRunner(args,res);
+    // A stalled network filesystem read may outlive AbortSignal, including in
+    // libuv's shared thread pool. A separate process owns every directory handle.
     res.set({"Content-Type":"application/x-ndjson; charset=utf-8","Cache-Control":"no-store"});
-    // A provider can block inside opendir/read for longer than the budget.
-    // End the HTTP stream independently. A late OS result must not reopen it.
-    const stopped = () => res.destroyed || res.writableEnded;
-    const deadline = setTimeout(() => {
-      if (stopped()) return;
-      const partial = "制限時間に達しました。ここまでの結果を表示しています。";
-      res.end(JSON.stringify({entries:batch,scanned,matched,skipped,done:true,limit:partial,error:""}) + "\n");
-    },budget.ms);
-    const clearDeadline = () => clearTimeout(deadline);
-    res.once("close",clearDeadline);
-    const send = async (done = false, error = "") => {
-      if (stopped()) return;
-      if (done) clearDeadline();
-      const line = JSON.stringify({entries:batch,scanned,matched,skipped,done,limit,error});
-      batch = [];
-      lastUpdate = Date.now();
-      if (!res.write(line + "\n") && !res.destroyed) {
-        await new Promise(resolve => {
-          const resume = () => {
-            res.off("drain",resume);
-            res.off("close",resume);
-            resolve();
-          };
-          res.once("drain",resume);
-          res.once("close",resume);
-        });
-      }
+    const worker = fork(path.join(__dirnameFromImport,"search-worker.js"),["--filnio-search"],{
+      env:{...process.env,ELECTRON_RUN_AS_NODE:"1"},silent:true,execArgv:[],windowsHide:true
+    });
+    const terminate = () => {
+      clearTimeout(deadline);
+      worker.stdout.destroy();
+      worker.stderr.destroy();
+      worker.stdin.destroy();
+      if (worker.connected) worker.disconnect();
+      if (worker.exitCode === null && !worker.killed) worker.kill("SIGKILL");
+      worker.unref();
     };
-    await send();
-    while (head < pending.length && !stopped() && !limit) {
-      if (Date.now()-start >= budget.ms) {
-        limit = "検索範囲の上限に達しました。フォルダを絞ってください。";
-        break;
-      }
-      const parent = pending[head];
-      pending[head++] = null;
-      if (head >= 4096 && head * 2 >= pending.length) {
-        pending.splice(0,head);
-        head = 0;
-      }
-      try {
-        // Do not follow links discovered inside the tree, including junctions.
-        if (parent !== base && (await fs.lstat(parent)).isSymbolicLink()) continue;
-        if (stopped()) return;
-        const dir = await fs.opendir(parent);
-        if (stopped()) { await dir.close(); return; }
-        for await (const item of dir) {
-          if (stopped()) return;
-          if (scanned >= budget.items || Date.now() - start >= budget.ms) {
-            limit = "検索範囲の上限に達しました。フォルダを絞ってください。";
-            break;
-          }
-          scanned++;
-          const directory = item.isDirectory();
-          if (item.isSymbolicLink() || (!directory && !item.isFile())) continue;
-          const fullPath = path.join(parent,item.name);
-          if (directory && recursive) {
-            if (pending.length - head < budget.folders) pending.push(fullPath);
-            else { skipped++; busyTree = true; }
-          }
-          if (fold(item.name).includes(needle)) {
-            const meta = await fs.lstat(fullPath).catch(()=>null);
-            if (stopped()) return;
-            if (meta?.isSymbolicLink()) continue;
-            batch.push({name:item.name,path:fullPath,parent,relativeParent:path.relative(base,parent),
-              modifiedAt:meta?.mtime || null,type:directory ? "directory" : "file"});
-            if (++matched === budget.hits) {
-              limit = "先頭" + budget.hits + "件を表示しています。名前を絞ってください。";
-              break;
-            }
-          }
-          if (batch.length >= 32 || Date.now() - lastUpdate >= 150) await send();
-        }
-      } catch {
-        if (stopped()) return;
-        if (parent === base) {
-          await send(true,"フォルダを開けません。場所とアクセス権を確認してください。");
-          res.end();
+    let last = {scanned:0,matched:0,skipped:0}, buffer = "";
+    const finish = (error,limit="")=>{
+      if (!res.destroyed && !res.writableEnded)
+        res.end(JSON.stringify({...last,entries:[],done:true,limit,error})+"\n");
+      terminate();
+    };
+    const deadline = setTimeout(()=>finish("","検索時間の上限に達しました。途中までの結果です。"),extended?182000:62000);
+    res.once("close",terminate);
+    worker.once("error",()=>finish("検索を開始できませんでした。"));
+    worker.stdout.setEncoding("utf8");
+    worker.stdout.on("data",chunk=>{
+      if (res.destroyed || res.writableEnded) return;
+      const lines = (buffer+chunk).split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        const packet = JSON.parse(line);
+        last = {scanned:packet.scanned,matched:packet.matched,skipped:packet.skipped};
+        if (packet.done) {
+          res.end(line+"\n");
+          terminate();
           return;
         }
-        skipped++;
+        if (!res.write(line+"\n") && !worker.stdout.isPaused()) {
+          worker.stdout.pause();
+          res.once("drain",()=>worker.stdout.resume());
+        }
       }
-    }
-    if (!stopped()) {
-      if (busyTree && !limit) limit = "未検索のフォルダがあります。";
-      await send(true);
-      res.end();
-    }
+    });
+    worker.stdout.once("end",()=>finish("検索を完了できませんでした。"));
+    worker.stderr.resume();
+    worker.send(args,error=>{if (error) finish("検索処理が終了しました。");});
   });
 
   app.get("/api/local/list", async (req, res) => {
@@ -2102,7 +2206,7 @@ export function createFILNIOServer({
       const names = await fs.readdir(target);
       const entries = await Promise.allSettled(names.map((name) => localEntry(target, name)));
       const resolvedEntries = entries.filter((item) => item.status === "fulfilled").map((item) => item.value);
-      await annotateDirectory(target, resolvedEntries);
+      await annotateDirectory(target, resolvedEntries,volumeLabels);
       res.json({
         path: target,
         parent: localParent(target),
@@ -2253,17 +2357,72 @@ export function createFILNIOServer({
     }
   });
 
+  // Keep deleted remote objects in a sibling folder, with an independent
+  // timestamped directory so names and extensions never need truncation.
+  const binLabel = "FILNIO Trash";
+  const validBatch = id=>typeof id==="string" && /^\d{13}-[a-f0-9]{24}$/.test(id);
+  function validRemotePath(p) {
+    if (typeof p!=="string" || !p.startsWith("/") || /[\\\r\n\0]/.test(p) ||
+        p!==path.posix.normalize(p) || p.split("/").some(s=>s.toLowerCase()===binLabel.toLowerCase()))
+      throw Error("元のフォルダを開いてください。");
+    return p;
+  }
+  async function binPath(session,parent,create=false) {
+    validRemotePath(parent);
+    const dir=remoteJoin(parent,binLabel);
+    const entry=(await session.list(parent)).find(e=>e.name===binLabel);
+    if (entry && entry.type!=="directory") throw Error("復元用フォルダを利用できません。");
+    if (!entry && !create) return null;
+    if (!entry) await session.mkdir(dir);
+    return dir;
+  }
+  async function recycleRemote(session,target) {
+    if (validRemotePath(target)==="/" || target.endsWith("/")) throw Error("対象を選び直してください。");
+    const dir=await binPath(session,remoteParent(target),true);
+    const id=Date.now()+"-"+crypto.randomBytes(12).toString("hex");
+    const batch=remoteJoin(dir,id);
+    await session.mkdir(batch);
+    try { await renameRemote(session,target,remoteJoin(batch,path.posix.basename(target))); }
+    catch (error) {await session.removeEmptyDir(batch).catch(()=>{});throw error;}
+  }
+  app.post("/api/remote/trash",async(req,res)=>{
+    const session=requireSession(req,res);
+    if (!session) return;
+    try {
+      const {parent,id,name}=req.body;
+      const dir=await binPath(session,parent);
+      const batches=dir ? (await session.list(dir)).filter(e=>e.type==="directory" && validBatch(e.name)) : [];
+      if (id!==undefined) {
+        const batch=batches.find(e=>e.name===id);
+        if (!batch) throw Error("復元する項目が見つかりません。");
+        const items=await session.list(batch.path);
+        if (items.length!==1 || items[0].name!==name || !name || /[\\/\r\n\0]/.test(name) || name==="." || name==="..")
+          throw Error("内容が変更されました。復元する項目を確認してください。");
+        await renameRemote(session,items[0].path,remoteJoin(parent,name));
+        await session.removeEmptyDir(batch.path).catch(()=>{});
+        return res.json({ok:true});
+      }
+      const entries=[];
+      for (const batch of batches.sort((a,b)=>b.name.localeCompare(a.name))) {
+        const items=await session.list(batch.path);
+        if (items.length===1) entries.push({id:batch.name,name:items[0].name,date:Number(batch.name.slice(0,13))});
+      }
+      res.json({entries});
+    } catch(error) { res.status(409).json({error:error.message}); }
+  });
+
   app.post("/api/delete", async (req, res) => {
     let session = null;
     try {
       if (req.body.side === "remote") {
         session = requireSession(req, res);
         if (!session) return;
-        await session.delete(req.body.path, req.body.type);
+        await recycleRemote(session,req.body.path);
       } else {
         const target = localTarget(req.body.path);
         if (!trashLocal) return res.status(501).json({ error: "ローカル削除にはFILNIOデスクトップアプリのゴミ箱機能が必要です。" });
         await trashLocal(target);
+        await retargetOrganizer(target,null);
       }
       res.json({ ok: true });
     } catch (error) {
@@ -2352,6 +2511,177 @@ export function createFILNIOServer({
     }
   });
 
+  // Check offline, recall-on-open/data-access and reparse point flags in one
+  // metadata-only pass. Provider paths are never interpolated into commands.
+  async function readableOnWindows(files,signal) {
+    const approved = new Set();
+    if (!files.length) return approved;
+    try {
+      const command = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); ' +
+        '$files=ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd()); $i=0; ' +
+        'foreach($file in $files){try{if(!([int][IO.File]::GetAttributes($file) -band 0x441400)){$i}}catch{};$i++}';
+      const {stdout} = await new Promise((resolve,reject)=>{
+        const child = execFile("powershell.exe",["-NoProfile","-NonInteractive","-Command",command],
+          {windowsHide:true,signal,timeout:15000},(error,stdout)=>error?reject(error):resolve({stdout}));
+        child.stdin.on("error",reject);
+        child.stdin.end(JSON.stringify(files.map(file=>file.path)));
+      });
+      for (const index of stdout.split(/\s+/)) if (/^\d+$/.test(index)) approved.add(files[Number(index)]?.path);
+    } catch { /* Unknown flags mean no content read. */ }
+    return approved;
+  }
+
+  // Both comparisons and duplicate searches start with metadata only. Content
+  // checks are opt-in, exclude managed storage and don't follow symlinks.
+  app.post("/api/local/inspect",async (req,res)=>{
+    const controller = new AbortController();
+    const signal = controller.signal;
+    res.once("close",()=>controller.abort());
+    try {
+      const {folder,mode} = req.body;
+      if (!path.isAbsolute(folder) || !["index","verify"].includes(mode)) throw Error("フォルダを指定してください。");
+      const root = await fs.realpath(folder);
+      const files = [], dirs = [root];
+      const limit = 12000;
+      let visited = 0, skipped = 0, ignored = 0;
+      while (dirs.length) {
+        signal.throwIfAborted();
+        const dir = dirs.pop();
+        let names;
+        try {
+          if (!(await fs.lstat(dir)).isDirectory()) { skipped++; continue; }
+          names = await fs.readdir(dir,{withFileTypes:true});
+        } catch (error) {
+          if (dir===root) throw error;
+          skipped++;
+          continue;
+        }
+        if ((visited+=names.length)>limit) throw Error("12,000件を超えました。対象フォルダを絞ってください。");
+        for (const item of names) {
+          signal.throwIfAborted();
+          if (item.isDirectory()) dirs.push(path.join(dir,item.name));
+          else if (item.isFile()) {
+            const filename = path.join(dir,item.name);
+            try {
+              const stat = await fs.lstat(filename);
+              if (!stat.isFile()) { skipped++; continue; }
+              files.push({path:filename,name:item.name,relative:path.relative(root,filename),size:stat.size,
+                modified:stat.mtimeMs,stamp:localStamp(stat)});
+            } catch { skipped++; }
+          } else skipped++;
+        }
+      }
+      if (mode === "index") return res.json({files,skipped,root});
+      const sizes = new Map(), groups = new Map();
+      for (const file of files) sizes.set(file.size,(sizes.get(file.size)||0)+1);
+      const mount = (await managedStorage.snapshot()).mountRoot;
+      const folders = new Map();
+      for (const file of files) {
+        if (sizes.get(file.size)<2) continue;
+        const dir = path.dirname(file.path);
+        if (!folders.has(dir)) folders.set(dir,[]);
+        folders.get(dir).push(file);
+      }
+      const readable = process.platform==="win32" ? await readableOnWindows([...folders.values()].flat(),signal) : null;
+      for (const [dir,candidates] of folders) {
+        signal.throwIfAborted();
+        const drive = path.parse(dir).root.slice(0,2).toUpperCase();
+        if ((mount && (dir===mount || dir.startsWith(mount+path.sep))) ||
+            (process.platform==="win32" && (!volumeLabels.has(drive) || dir.startsWith("\\\\")))) {
+          ignored += candidates.length;
+          continue;
+        }
+        const labels = [];
+        for (const file of candidates) {
+          const entry = await localEntry(dir,file.name).catch(()=>null);
+          if (entry) labels.push(entry);
+        }
+        await annotateDirectory(dir,labels,volumeLabels);
+        const entries = await managedStorage.annotate(dir,labels);
+        const local = new Set(entries.filter(e=>!e.providerManaged && !e.cloud).map(e=>e.name));
+        for (const file of candidates) {
+          signal.throwIfAborted();
+          if (!local.has(file.name) || (readable && !readable.has(file.path))) { ignored++; continue; }
+          try {
+            const stat = await fs.lstat(file.path);
+            if (!stat.isFile() || localStamp(stat)!==file.stamp) { skipped++; continue; }
+            const digest = crypto.createHash("sha256");
+            const stream = createReadStream(file.path,{signal,flags:fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW || 0)});
+            for await (const chunk of stream) digest.update(chunk);
+            if (localStamp(await fs.lstat(file.path))!==file.stamp) { skipped++; continue; }
+            const key = digest.digest("hex");
+            if (!groups.has(key)) groups.set(key,[]);
+            groups.get(key).push(file);
+          } catch { skipped++; }
+        }
+      }
+      signal.throwIfAborted();
+      res.json({groups:[...groups.values()].filter(group=>group.length>1),ignored,skipped});
+    } catch (error) {
+      if (!signal.aborted) res.status(400).json({error:error.message});
+    }
+  });
+
+  app.post("/api/local/transfer", async (req,res)=>{
+    try {
+      const {items,move=false,destinationDir,sync=false} = req.body;
+      if (!Array.isArray(items) || !items.length || !path.isAbsolute(destinationDir) ||
+          (sync && move) || typeof move !== "boolean") throw Error("転送内容を確認してください。");
+      const root = localTarget(destinationDir);
+      const reserved = new Set(), plan = [];
+      for (const item of items) {
+        if (!path.isAbsolute(item.from) || !item.name || item.name !== path.basename(item.name) ||
+            item.name === "." || item.name === ".." || (process.platform === "win32" && /[:\\\/]/.test(item.name))) {
+          throw Error("名前またはパスが無効です。");
+        }
+        const from = localTarget(item.from);
+        const relative = sync ? item.relative : item.name;
+        if (!relative || path.isAbsolute(relative) || path.basename(relative)!==item.name ||
+            relative.split(path.sep).some(part=>!part || part==="." || part==="..")) throw Error("転送先を確認してください。");
+        const to = path.resolve(root,relative);
+        if (path.relative(root,to)!==relative || to === from || to.startsWith(from + path.sep)) throw Error("同じ場所やその配下に転送できません。");
+        const key = to.normalize("NFC").toLowerCase();
+        if (reserved.has(key)) throw collision(item.name);
+        reserved.add(key);
+        const stat = await fs.lstat(from);
+        const stamp = localStamp(stat);
+        if (sync && (!stat.isFile() || item.stamp!==stamp)) throw Error("比較後に転送元が変更されました。再度比較してください。");
+        plan.push({from,to,stamp,relative:sync ? relative : ""});
+      }
+      const job = {id:crypto.randomUUID(),direction:"local",move,items:plan,destinationDir:root,
+        label:(sync ? "差分コピー" : move ? "移動" : "コピー")+" ("+items.length+"件)",
+        status:"queued",totalBytes:0,transferredBytes:0,doneCount:0,currentName:"",
+        abort:new AbortController(),createdAt:new Date().toISOString()};
+      transfers.set(job.id,job);
+      transferQueue.push(job.id);
+      emitJob(job,true);
+      void pumpTransferQueue();
+      res.json({jobId:job.id,job:publicJob(job)});
+    } catch (error) { res.status(400).json({error:error.message}); }
+  });
+
+  app.post("/api/transfer/control",(req,res)=>{
+    const {action,jobId} = req.body;
+    const job = transfers.get(jobId);
+    if (!job) return res.status(404).json({error:"転送が見つかりません。"});
+    if (action==="retry" && publicJob(job).retryable) {
+      job.abort = new AbortController();
+      job.status = "queued";
+      job.error = null;
+      transferQueue.push(job.id);
+      emitJob(job,true);
+      void pumpTransferQueue();
+    } else {
+      const from = transferQueue.indexOf(jobId);
+      const to = from + (action==="up" ? -1 : 1);
+      if (!["up","down"].includes(action) || from<0 || to<0 || to>=transferQueue.length)
+        return res.status(409).json({error:"待機順が変わりました。"});
+      [transferQueue[from],transferQueue[to]] = [transferQueue[to],transferQueue[from]];
+      notifyQueueOrder();
+    }
+    res.json({ok:true});
+  });
+
   // Enqueue a transfer job. Body: { sessionId, direction: "upload"|"download",
   // items: [{ path, type, name }], destinationDir }
   app.post("/api/transfer", async (req, res) => {
@@ -2395,7 +2725,12 @@ export function createFILNIOServer({
     const job = transfers.get(req.body.jobId);
     if (!job) return res.status(404).json({ error: "転送ジョブが見つかりません。" });
     if (job.phase === "cleaning" || !["queued","running"].includes(job.status)) return res.json({ ok: false });
-    if (job.status === "queued") job.status = "canceled";
+    if (job.status === "queued") {
+      job.status = "canceled";
+      const index = transferQueue.indexOf(job.id);
+      if (index>=0) transferQueue.splice(index,1);
+      notifyQueueOrder();
+    }
     job.abort.abort();
     emitJob(job, true);
     res.json({ ok: true });
@@ -2467,6 +2802,7 @@ export async function startFILNIOServer({
   tlsOptions = null,
   credentialCipher = null,
   installMediaAddon = null,
+  searchRunner = null,
   selectArchiveTool = null,
   setupManagedNAS = null,
   enforceLoopbackHost = false,
@@ -2477,7 +2813,7 @@ export async function startFILNIOServer({
   if (!isLoopbackHost && (!tlsOptions || accessToken.length < 16)) {
     throw new Error("LAN接続にはTLSと16文字以上のアクセストークンが必要です。");
   }
-  const fileHub = createFILNIOServer({ staticDir, accessToken, credentialCipher, installMediaAddon, selectArchiveTool, setupManagedNAS, enforceLoopbackHost: enforceLoopbackHost || isLoopbackHost, trashLocal, openLocal });
+  const fileHub = createFILNIOServer({ searchRunner, staticDir, accessToken, credentialCipher, installMediaAddon, selectArchiveTool, setupManagedNAS, enforceLoopbackHost: enforceLoopbackHost || isLoopbackHost, trashLocal, openLocal });
   await fileHub.migrateCredentials().catch(() => {});
   const server = await new Promise((resolve, reject) => {
     const listener = tlsOptions

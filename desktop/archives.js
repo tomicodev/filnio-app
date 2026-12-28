@@ -1,5 +1,7 @@
 import fs from "node:fs/promises";
-import {createWriteStream, existsSync, readFileSync} from "node:fs";
+import {Readable, Writable} from "node:stream";
+import {ZipWriter} from "@zip.js/zip.js";
+import {createReadStream, createWriteStream, existsSync, readFileSync} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {spawn} from "node:child_process";
@@ -39,6 +41,56 @@ function components(name) {
   if (names.some(part => part === ".." || /[:<>|"?*\x00-\x1f]/.test(part) || /[ .]$/.test(part) ||
       /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) throw new Error("保存できないファイル名が含まれています。");
   return names;
+}
+
+// One selection per archive. Never follow a directory link or replace an existing output.
+export async function createArchive(sources,filename) {
+  if (!Array.isArray(sources) || !sources.length || !sources.every(s=>typeof s==="string" && path.isAbsolute(s)))
+    throw Error("圧縮するファイルを選択してください。");
+  const items=sources.map(s=>path.resolve(s)), parent=path.dirname(items[0]);
+  if (new Set(items).size!==items.length || items.some(s=>s===parent || path.dirname(s)!==parent))
+    throw Error("同じフォルダの項目を選択してください。");
+  if (typeof filename!=="string" || !/\.zip$/i.test(filename) || filename=== ".zip" ||
+      filename.includes("/") || components(filename).length!==1)
+    throw Error("ZIPの名前を確認してください。");
+  const destination=path.join(parent,filename);
+  if (await fs.lstat(destination).then(()=>true,e=>{ if (e.code==="ENOENT") return false; throw e; }))
+    throw Error("同名の項目があります。別の名前を指定してください。");
+  const staging=await fs.mkdtemp(path.join(parent,".filnio-zip-"));
+  const temp=path.join(staging,"archive.part");
+  const file=await fs.open(temp,"wx",0o600).catch(async e=>{await fs.rmdir(staging);throw e;});
+  const output=file.createWriteStream();
+  const closed=new Promise(resolve=>output.once("close",resolve));
+  let total=0,files=0;
+  try {
+    const writer=new ZipWriter(Writable.toWeb(output),{useWebWorkers:false});
+    async function add(source) {
+      if (++total>500000) throw Error("圧縮する項目が多すぎます。");
+      const rel=path.relative(parent,source).split(path.sep).join("/");
+      components(rel);
+      const st=await fs.lstat(source);
+      if (st.isDirectory()) {
+        await writer.add(rel+"/",null,{directory:true,lastModDate:st.mtime});
+        for (const entry of await fs.readdir(source)) await add(path.join(source,entry));
+      } else if (st.isFile()) {
+        await writer.add(rel,Readable.toWeb(createReadStream(source)),{lastModDate:st.mtime});
+        const end=await fs.lstat(source);
+        if (end.size!==st.size || end.mtimeMs!==st.mtimeMs || end.ino!==st.ino)
+          throw Error("圧縮中に元ファイルが変更されました。");
+        files++;
+      } else throw Error("リンクまたは特殊ファイルが含まれています。");
+    }
+    for (const source of items) await add(source);
+    await writer.close();
+    await closed;
+    await fs.copyFile(temp,destination,fs.constants.COPYFILE_EXCL);
+    return {destination,files};
+  } finally {
+    output.destroy();
+    await closed;
+    await fs.unlink(temp).catch(()=>{});
+    await fs.rmdir(staging).catch(()=>{});
+  }
 }
 
 export async function extractArchive(source) {

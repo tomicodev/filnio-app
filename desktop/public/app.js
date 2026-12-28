@@ -1,7 +1,10 @@
 import {installPanes} from "./panes.js";
+import {prepareLocal,enqueueLocal,findDuplicates,queueControls} from "./local-transfers.js";
 import {inspectFile} from "./quick-preview.js";
 import {showBatchRename} from "./batch-rename.js";
 import {installDeepSearch} from "./deep-search.js";
+import {installOrganizer} from "./organizer.js";
+import {installViews} from "./views.js";
 const state = {
   sessionId: "",
   remoteLabel: "",
@@ -27,10 +30,12 @@ const state = {
   textDialogResolve: null,
   theme: localStorage.getItem("filnio.theme") || "system",
   viewMode: localStorage.getItem("filnio.viewMode") || "list",
+  foldersFirst: true, groupBy: "none",
   sort: "name",
   sortDir: "asc",
   query: "",
   typeFilter: "all",
+  tagFilters: [],
   media: {
     element: null,
     entry: null,
@@ -88,6 +93,7 @@ async function setupAppearance() {
   for (const [key,value] of Object.entries(appearanceDefaults)) applySize(key,value);
   const restored = await api("/api/appearance").catch(()=>({}));
   for (const [key,value] of Object.entries(restored)) applySize(key,value);
+  views.restore(restored);
   for (const slider of document.querySelectorAll("#appearancePanel input")) {
     slider.addEventListener("input",()=>applySize(slider.dataset.pref,Number(slider.value)));
     slider.addEventListener("change",()=>saveSizes({[slider.dataset.pref]:Number(slider.value)}));
@@ -263,6 +269,7 @@ async function api(url, options = {}) {
     error.challenge = payload.challenge;
     throw error;
   }
+  if (["/api/move","/api/rename","/api/delete","/api/local/move-history"].includes(url)) organizer.referencesChanged();
   return payload;
 }
 
@@ -390,7 +397,7 @@ function sortEntries(entries) {
       if (Number.isFinite(x) !== Number.isFinite(y)) return Number.isFinite(x) ? -1 : 1;
       cmp = x - y;
     } else {
-      if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
+      if (state.foldersFirst && a.type !== b.type) return a.type === "directory" ? -1 : 1;
       if (sort === "kind") cmp = collator.compare(kindFor(a),kindFor(b));
     }
     return (cmp || collator.compare(a.name,b.name)) * dir;
@@ -400,7 +407,7 @@ function sortEntries(entries) {
 function visibleEntries() {
   const q = state.query.trim().toLowerCase();
   const entries = sortEntries(state.current.entries);
-  return entries.filter((entry) => (!q || entry.name.toLowerCase().includes(q)) && matchesType(entry));
+  return views.group(entries.filter((entry) => (!q || entry.name.toLowerCase().includes(q)) && matchesType(entry) && organizer.matches(entry)));
 }
 
 function matchesType(entry) {
@@ -416,6 +423,7 @@ function matchesType(entry) {
 
 function resetSearch() {
   state.query = "";
+  state.tagFilters = [];
   state.typeFilter = "all";
   nodes.searchInput.value = nodes.homeSearchInput.value = "";
   $("#typeFilter").value = "all";
@@ -424,7 +432,7 @@ function resetSearch() {
 
 function syncFileCommands() {
   $("#searchClearBtn").classList.toggle("hidden", !state.query);
-  $("#resetFiltersBtn").classList.toggle("hidden", !state.query && state.typeFilter === "all");
+  $("#resetFiltersBtn").classList.toggle("hidden", !state.query && state.typeFilter === "all" && !state.tagFilters.length);
   const select = $("#folderSort");
   for (const option of select.options) {
     const key = option.value.split("-")[0];
@@ -436,7 +444,8 @@ function syncFileCommands() {
 function captureView() {
   return {
     query:state.query, type:state.typeFilter, sort:state.sort, dir:state.sortDir,
-    mode:state.viewMode, selected:[...state.selected], anchor:state.selectionAnchor,
+    tags:[...state.tagFilters],
+    mode:state.viewMode, group:state.groupBy, left:nodes.fileRows.scrollLeft, selected:[...state.selected], anchor:state.selectionAnchor,
     top:nodes.fileRows.scrollTop, focus:document.activeElement?.closest(".file-entry")?.dataset.key
   };
 }
@@ -445,7 +454,9 @@ function restoreView(view) {
   if (!view) return;
   state.query = nodes.searchInput.value = nodes.homeSearchInput.value = view.query;
   state.typeFilter = $("#typeFilter").value = view.type;
+  state.tagFilters = view.tags || [];
   state.viewMode = view.mode;
+  state.groupBy = view.group || "none";
   state.sort = view.sort;
   state.sortDir = view.dir;
   state.selected = new Set(view.selected);
@@ -455,6 +466,7 @@ function restoreView(view) {
 
 function positionView(view) {
   nodes.fileRows.scrollTop = view?.top || 0;
+  nodes.fileRows.scrollLeft = view?.left || 0;
   if (!view?.focus) return;
   nodes.fileRows.querySelector(`[data-key="${CSS.escape(view.focus)}"]`)?.focus({preventScroll:true});
 }
@@ -620,6 +632,7 @@ function updateChrome() {
   updateDeepSearch();
   const isHome = state.current.side === "home";
   window.filnioFavorites.update(state.current.side, state.current.path);
+  if (isHome) organizer.syncFilters();
   nodes.homeView.classList.toggle("hidden", !isHome);
   nodes.workspace.classList.toggle("hidden", isHome);
   nodes.pathbar.classList.toggle("hidden", isHome);
@@ -630,6 +643,7 @@ function updateChrome() {
   renderBreadcrumb();
   nodes.disconnectBtn.disabled = !state.sessionId;
   nodes.fileRows.className = `file-list ${state.viewMode}`;
+  views.layout();
   nodes.browser.classList.toggle("grid-mode", state.viewMode === "grid");
   nodes.browser.classList.toggle("list-mode", state.viewMode === "list");
   nodes.listHead.classList.toggle("hidden", state.viewMode !== "list");
@@ -875,6 +889,7 @@ function homeCard(item) {
 }
 
 function renderRows() {
+  organizer.syncFilters();
   renderSortHeader();
   syncFileCommands();
   const entries = visibleEntries();
@@ -883,7 +898,7 @@ function renderRows() {
     nodes.fileRows.classList.add("empty");
     const empty = document.createElement("div");
     empty.className = "empty-state";
-    const filtered = Boolean(state.query || state.typeFilter !== "all");
+    const filtered = Boolean(state.query || state.typeFilter !== "all" || state.tagFilters.length);
     empty.append(icon(filtered ? "search_off" : "folder_open"));
     const title = document.createElement("strong");
     title.textContent = filtered ? "一致する項目がありません" : "空のフォルダ";
@@ -901,7 +916,7 @@ function renderRows() {
     return;
   }
   nodes.fileRows.classList.remove("empty");
-  for (const entry of entries) nodes.fileRows.append(renderEntry(entry));
+  views.populate(entries,renderEntry);
   syncSelectionState();
   updateSelectionStatus();
   renderPreviewPane();
@@ -1032,6 +1047,7 @@ function renderPreviewPane() {
   if (!nodes.previewPane || state.current.side === "home") return;
   const selected = selectedEntries();
   const entry = previewEntry();
+  views.preview(entry);
   const sourceLabel = state.current.side === "remote"
     ? state.remoteLabel || "Remote"
     : "この端末";
@@ -1231,11 +1247,22 @@ function connectTransferStream() {
 function applyTransferJob(job) {
   const prev = state.transfers.get(job.id);
   state.transfers.set(job.id, job);
+  if (job.direction==="local" && panes.active()) panes.update();
   const settled = ["completed", "error", "canceled"].includes(job.status);
   if (settled && (!prev || prev.status !== job.status)) onTransferSettled(job);
 }
 
 async function onTransferSettled(job) {
+  if (job.direction === "local") {
+    const msg = job.label + "　" + job.doneCount + "/" + job.fileCount + "件完了";
+    toast(msg + (job.error ? "　"+job.error : job.status==="canceled" ? "　中止しました" : ""),Boolean(job.error));
+    if (panes.active()) void panes.peerRefresh();
+    if (state.current.side==="local" && !state.openingFolder && !document.querySelector("dialog[open],.inline-rename")) {
+      const {path,title} = state.current;
+      await loadPane(path,{side:"local",title,skipRecent:true,skipHistory:true,view:captureView(),peerRefresh:true});
+    }
+    return;
+  }
   if (panes.active()) void panes.peerRefresh();
   if (job.status === "completed") {
     toast(`${job.label}: ${job.fileCount}件 完了`);
@@ -1306,8 +1333,11 @@ function transferStatusText(job) {
   return job.status;
 }
 
+let transferHideTimer;
 function renderTransfers() {
-  const jobs = [...state.transfers.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  const position = job=>job.status==="running" ? -1 : job.status==="queued" ? job.queueIndex : Infinity;
+  const jobs = [...state.transfers.values()].sort((a,b)=>position(a)-position(b) || b.createdAt.localeCompare(a.createdAt));
+  clearTimeout(transferHideTimer);
   if (!jobs.length) {
     nodes.transferTray.classList.add("hidden");
     return;
@@ -1317,6 +1347,9 @@ function renderTransfers() {
   nodes.transferTray.classList.toggle("collapsed", state.transferTrayCollapsed);
   $("#transferTrayTitle").textContent = active ? `転送 (${active})` : "転送";
   nodes.transferList.replaceChildren(...jobs.map(renderTransferItem));
+  if (jobs.every(job=>job.status==="completed" && job.direction==="local")) {
+    transferHideTimer = setTimeout(()=>nodes.transferTray.classList.add("hidden"),3500);
+  }
 }
 
 function renderTransferItem(job) {
@@ -1325,17 +1358,19 @@ function renderTransferItem(job) {
 
   const top = document.createElement("div");
   top.className = "transfer-item-top";
-  top.append(icon(job.direction === "upload" ? "upload" : "download"));
+  top.append(icon(job.direction==="local" ? (job.move ? "drive_file_move":"content_copy") : job.direction === "upload" ? "upload" : "download"));
   const name = document.createElement("span");
   name.className = "transfer-item-name";
   name.textContent = job.currentName || job.label;
   name.title = job.destinationDir || "";
   top.append(name);
+  queueControls(top,job,state.transfers,api,toast);
   if (job.status === "queued" || (job.status === "running" && job.phase !== "cleaning")) {
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.className = "transfer-item-cancel";
-    cancel.title = "キャンセル";
+    cancel.title = job.direction==="local" && job.status==="running" ? "現在の項目が完了したら停止" : "キャンセル";
+    cancel.setAttribute("aria-label",cancel.title);
     cancel.append(icon("close"));
     cancel.addEventListener("click", () => cancelTransfer(job.id));
     top.append(cancel);
@@ -1360,6 +1395,7 @@ function renderTransferItem(job) {
     : `${counts}${job.totalBytes ? `  ${formatBytes(job.transferredBytes)} / ${formatBytes(job.totalBytes)}` : ""}`;
   const status = document.createElement("span");
   status.textContent = transferStatusText(job);
+  detail.title = detail.textContent;
   meta.append(detail, status);
   item.append(meta);
   return item;
@@ -1463,15 +1499,29 @@ function setupDragAndDrop() {
     target = null;
     nodes.dropOverlay.classList.add("hidden");
   };
-  // Dropping onto Favorites stores paths only. Never route these drops to copy/move.
+  // The heading pins folders. Existing local shortcuts are copy targets.
   const favorites = $("#favoriteList");
+  const copyTarget = event => event.target.closest(".favorite-open[data-favorite]")?.dataset.favorite;
   const folders = () => state.dragItems?.filter(item => item.side === "local" && item.type === "directory") || [];
   const dropOver = event => {
     if (event.defaultPrevented) return;
     event.preventDefault();
     event.stopPropagation();
     clear();
-    const allowed = folders().length > 0 || (osFilesDragged(event) && window.filnioFiles?.pathForFile);
+    const destination = copyTarget(event);
+    if (destination) {
+      unhighlight();
+      if (state.dragItems?.length || (osFilesDragged(event) && window.filnioFiles?.pathForFile)) {
+        target = event.target.closest(".favorite-open");
+        target.classList.add("drop-target");
+        nodes.dropOverlayText.textContent = destination + " にコピー";
+        nodes.dropOverlay.classList.remove("hidden");
+        event.dataTransfer.dropEffect = "copy";
+      } else event.dataTransfer.dropEffect = "none";
+      return;
+    }
+    const allowed = !event.target.closest(".favorite-row") &&
+      (folders().length > 0 || (osFilesDragged(event) && window.filnioFiles?.pathForFile));
     favorites.classList.toggle("pin-target",Boolean(allowed));
     event.dataTransfer.dropEffect = allowed ? "copy" : "none";
   };
@@ -1487,6 +1537,18 @@ function setupDragAndDrop() {
     event.stopPropagation();
     clear();
     unhighlight();
+    const destination = copyTarget(event);
+    if (destination) {
+      const items = state.dragItems;
+      state.dragItems = null;
+      const transfer = items?.[0]?.side==="remote"
+        ? startTransfer({direction:"download",items,destinationDir:destination,label:"お気に入りへコピー"})
+        : items?.length ? copyLocalPaths(items.map(e=>e.path),destination)
+        : handleOsDrop(event.dataTransfer,destination,"local");
+      void transfer.then(()=>panes.peerRefresh()).catch(error=>toast(error.message,true));
+      return;
+    }
+    if (event.target.closest(".favorite-row")) return;
     const paths = state.dragItems ? folders().map(e=>e.path)
       : Array.from(event.dataTransfer.files).map(file=>window.filnioFiles?.pathForFile(file)).filter(Boolean);
     state.dragItems = null;
@@ -1542,29 +1604,9 @@ async function handleOsDrop(dataTransfer, destination, side) {
 }
 
 async function copyLocalPaths(paths, destination) {
-  const request = state.paneRequest;
-  const result = await api("/api/local/list?" + new URLSearchParams({path:destination}));
-  const reservedNames = new Set(result.entries.map(entry => entry.name));
-  let ok = 0;
-  for (const source of paths) {
-    const base = source.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
-    const targetName = uniquePasteName(base, reservedNames);
-    const targetPath = joinTargetPath(destination, targetName);
-    try {
-      await api("/api/copy", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ side: "local", from: source, to: targetPath, type: "directory" })
-      });
-      ok += 1;
-    } catch (error) {
-      toast(`${base}: ${error.message}`, true);
-    }
-  }
-  if (ok) {
-    toast(`${ok}件コピーしました`);
-    if (request === state.paneRequest && !state.openingFolder && state.current.side !== "home") await loadPane(state.current.path, { side: state.current.side, title: state.current.title, skipRecent: true });
-  }
+  const items = paths.map(path=>({path,name:path.split(path.startsWith("/")?"/":"\\").filter(Boolean).pop()}));
+  const plan = await prepareLocal(api,items,destination,false);
+  if (plan?.length) await enqueueLocal(api,plan,destination);
 }
 
 function renderEntry(entry) {
@@ -1639,6 +1681,7 @@ function renderEntry(entry) {
   check.setAttribute("aria-hidden","true");
 
   button.append(thumb, name, modified, size, kind, badge, check);
+  organizer.decorate(entry,name);
   const indicator = storageIndicator(entry);
   if (indicator) button.append(indicator);
   if (entry.type === "directory") {
@@ -1748,6 +1791,13 @@ async function dropDragItemsInto(destDir, copy) {
   const items = state.dragItems || [];
   const request = state.paneRequest, side = state.current.side, sessionId = state.sessionId;
   state.dragItems = null;
+  if (side==="local") {
+    try {
+      const plan = await prepareLocal(api,items,destDir,!copy);
+      if (plan?.length) await enqueueLocal(api,plan,destDir,!copy);
+    } catch (error) { toast(error.message,true); }
+    return;
+  }
   let ok = 0;
   for (const item of items) {
     const targetPath = joinTargetPath(destDir, item.name);
@@ -2303,8 +2353,27 @@ function nextMedia(delta = 1) {
 let extracting = false;
 function archiveActions(entries) {
   const archives = entries.filter(entry => entry.type === "file" && /\.(zipx?|7z|rar|tar(?:\.(gz|bz2|xz|zst))?|tgz|tbz2?|txz|tzst|cab|cpio)$/i.test(entry.name));
-  if (state.current.side !== "local" || !archives.length) return [];
-  return [[archives.length === 1 ? "個別フォルダーに展開" : archives.length + "件を個別フォルダーに一括展開", async () => {
+  if (state.current.side !== "local" || !entries.length) return [];
+  const zip = ["ZIPに圧縮…",async()=>{
+    if (extracting) return toast("圧縮または展開中です。");
+    const folder=state.current;
+    const value=await askText({title:"ZIPに圧縮",label:"ファイル名",value:entries.length===1?entries[0].name+".zip":"アーカイブ.zip",submitLabel:"圧縮"});
+    if (!value?.trim() || state.current!==folder) return;
+    if (entries.some(e=>e.providerManaged || (e.cloud && !e.cloud.complete) || e.type==="directory") &&
+        !await askConfirm({message:"フォルダの中も圧縮します。クラウド上のファイルは端末にダウンロードされる場合があります。",confirmLabel:"圧縮"})) return;
+    if (extracting || state.current!==folder) return;
+    extracting=true;
+    try {
+      const name=/\.zip$/i.test(value.trim())?value.trim():value.trim()+".zip";
+      toast("圧縮中　"+name);
+      const result=await api("/api/local/archive",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({paths:entries.map(e=>e.path),name})});
+      if (state.current===folder) await loadPane(folder.path,{side:"local",skipRecent:true});
+      toast(name+" を作成しました（"+result.files+"ファイル）");
+    } catch(error) {toast(error.message,true);} finally {extracting=false;}
+  }];
+  if (!archives.length) return [zip];
+  return [zip,[archives.length === 1 ? "個別フォルダーに展開" : archives.length + "件を個別フォルダーに一括展開", async () => {
     if (extracting) return toast("展開中です。");
     extracting = true;
     const folder = state.current.path, results = [];
@@ -2338,13 +2407,18 @@ function showEntryActions(entry, anchor) {
     showSelectionActions(resolvedAnchor);
     return;
   }
-  showActions(entry.name, [
+  showActions(entry.name,entryCommands(entry),resolvedAnchor);
+}
+
+function entryCommands(entry) {
+  return [
     ...archiveActions([entry]),
     ...cloudActions([entry]),
     ...panes.menu([entry]),
     [entry.type === "directory" || isImage(entry) || isVideo(entry) || isAudio(entry) || isText(entry) || fileExt(entry) === "pdf" ? "開く" : state.current.side === "local" ? "既定のアプリで開く" : "ダウンロードして開く", () => openEntry(entry)],
     ...(entry.type === "directory" ? [["新しいタブで開く", () => openFolderTab(entry)]] : []),
     ...(entry.type === "directory" && state.current.side === "local" ? [window.filnioFavorites.action(entry.path)] : []),
+    ...organizer.actions([entry]),
     ...(isAudio(entry) && state.media.entry ? [
       ["次に再生", () => enqueueTrack(entry, true)],
       ["キューの末尾へ", () => enqueueTrack(entry, false)]
@@ -2357,7 +2431,7 @@ function showEntryActions(entry, anchor) {
     ["名前を変更", () => renameEntry(entry)],
     ["削除", () => deleteEntry(entry)],
     ["パスをコピー", () => copyText(entry.path)]
-  ], resolvedAnchor);
+  ];
 }
 
 function showPlaybackActions(anchor) {
@@ -2371,15 +2445,23 @@ function showPlaybackActions(anchor) {
 }
 
 function showMainActions(anchor) {
+  showActions("操作", [["操作を検索…",()=>organizer.palette()], ...mainCommands(anchor)], anchor);
+}
+function mainCommands(anchor) {
   const selected = selectedEntries();
   const actions = [
     ["新しいタブ", newFolderTab],
     [panes.active() ? "分割表示を終了" : "左右に分割", panes.toggleSplit],
+    ...(state.current.side==="local" ? [["重複ファイルを探す",()=>findDuplicates(api,state.current.path,path=>loadPane(path,{side:"local"}))]] : []),
+    ["転送履歴",()=>{state.transferTrayCollapsed=false;renderTransfers();if (!state.transfers.size) toast("転送履歴はありません");}],
     ["表示: リスト", () => setViewMode("list")],
     ["表示: グリッド", () => setViewMode("grid")],
+    ["表示: カラム", () => setViewMode("columns")],
+    ["表示: ギャラリー", () => setViewMode("gallery")],
     ["すべて選択", selectAllVisible],
     ["サーバーへ接続", () => { resetConnectDialog(); nodes.connectDialog.showModal(); }],
     ["共有フォルダを追加", addNetworkPlace],
+    ...(state.current.side==="remote" ? [["この場所で削除した項目を復元…",()=>restoreDeleted(anchor)]] : []),
     [`テーマ: ${THEME_LABELS[state.theme]}`, cycleTheme],
     ["設定", openSettingsDialog]
   ];
@@ -2393,7 +2475,7 @@ function showMainActions(anchor) {
     actions.unshift(["選択項目の操作", () => showSelectionActions(anchor)]);
     actions.unshift(["選択をクリア", clearSelection]);
   }
-  showActions("操作", actions, anchor);
+  return actions;
 }
 
 async function openSettingsDialog() {
@@ -2504,6 +2586,8 @@ function showFolderActions(anchor) {
     ["すべて選択", selectAllVisible],
     ["リスト表示", () => setViewMode("list")],
     ["グリッド表示", () => setViewMode("grid")],
+    ["カラム表示", () => setViewMode("columns")],
+    ["ギャラリー表示", () => setViewMode("gallery")],
     ["表示オプション", () => $("#appearanceBtn").click()]
   ], anchor);
 }
@@ -2524,9 +2608,14 @@ function showSelectionActions(anchor) {
   const selected = selectedEntries();
   if (!selected.length) return;
   if (selected.length === 1) return showEntryActions(selected[0], anchor);
-  showActions(selected.length+"件選択", [
+  showActions(selected.length+"件選択",selectionCommands(selected),anchor);
+}
+
+function selectionCommands(selected) {
+  return [
     ...archiveActions(selected), ...cloudActions(selected),
     ...panes.menu(selected),
+    ...organizer.actions(selected),
     ...(state.current.side === "local" ? [["一括で名前を変更",()=>renameSelection(selected)]] : []),
     ["コピー", () => setClipboard(selected,"copy")],
     ["移動", () => setClipboard(selected,"move")],
@@ -2535,7 +2624,7 @@ function showSelectionActions(anchor) {
     ["名前をコピー", copySelectedNames],
     ["選択をクリア", clearSelection],
     ["削除", deleteSelected]
-  ], anchor);
+  ];
 }
 
 // Cursor-anchored desktop context menu (replaces the mobile-style action sheet).
@@ -2760,42 +2849,53 @@ function renameEntry(entry) {
   input.setSelectionRange(0, dot > 0 ? dot : entry.name.length);
 }
 
-async function deleteEntry(entry) {
-  const message = state.current.side === "remote"
-    ? `${entry.name} を完全に削除しますか？ この操作は元に戻せません。`
-    : `${entry.name} を削除しますか？`;
-  if (!(await askConfirm({ message, confirmLabel: "削除", danger: true }))) return;
+async function restoreDeleted(anchor) {
+  const folder=state.current, sessionId=state.sessionId;
+  const current=()=>state.current===folder && sessionId===state.sessionId;
+  const request=extra=>api("/api/remote/trash",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({sessionId,parent:folder.path,...extra})});
   try {
-    await api("/api/delete", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ side: state.current.side, sessionId: state.sessionId, path: entry.path, type: entry.type })
-    });
-    await loadPane(state.current.path, { side: state.current.side, title: state.current.title });
-  } catch (error) {
-    toast(error.message, true);
-  }
+    const {entries}=await request({});
+    if (!current()) return;
+    if (!entries.length) return toast("この場所で復元できる項目はありません。");
+    showActions("元の場所に復元",entries.map(({name,id,date})=>[
+      name+"　"+new Date(date).toLocaleString("ja-JP"),async()=>{
+        if (!await askConfirm({message:name+" を "+folder.path+" に戻しますか？",confirmLabel:"復元"}) || !current()) return;
+        try {
+          await request({id,name});
+          if (current()) await loadPane(folder.path,{side:"remote",title:folder.title});
+          toast(name+" を復元しました");
+        } catch(error) {toast(error.message,true);}
+      }
+    ]),anchor);
+  } catch(error) {toast(error.message,true);}
 }
 
-async function deleteSelected() {
-  const items = selectedEntries();
+function deleteEntry(entry) {return deleteItems([entry]);}
+function deleteSelected() {return deleteItems(selectedEntries());}
+async function deleteItems(items) {
   if (!items.length) return;
-  const message = state.current.side === "remote"
-    ? `${items.length}件の項目を完全に削除しますか？ この操作は元に戻せません。`
-    : `${items.length}件の項目を削除しますか？`;
-  if (!(await askConfirm({ message, confirmLabel: "削除", danger: true }))) return;
+  const folder=state.current, sessionId=state.sessionId;
+  const current=()=>state.current===folder && sessionId===state.sessionId;
+  const remote=folder.side==="remote";
+  const label=items.length===1?items[0].name:items.length+"件の項目";
+  const message=remote?label+" を同じ場所の「FILNIO Trash」に移しますか？\n操作メニューから復元できます。サーバーの空き容量は増えません。"
+    : label+" をゴミ箱に移しますか？";
+  if (!await askConfirm({message,confirmLabel:"ゴミ箱に移す",danger:true}) || !current()) return;
+  let moved=0;
   try {
     for (const entry of items) {
-      await api("/api/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ side: state.current.side, sessionId: state.sessionId, path: entry.path, type: entry.type })
-      });
+      if (!current()) break;
+      await api("/api/delete",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({side:folder.side,sessionId,path:entry.path,type:entry.type})});
+      moved++;
     }
-    clearSelection(false);
-    await loadPane(state.current.path, { side: state.current.side, title: state.current.title });
-  } catch (error) {
-    toast(error.message, true);
+  } catch(error) {toast((moved?moved+"件移動済み。":"")+error.message,true);}
+  finally {
+    if (moved && current()) {
+      clearSelection(false);
+      await loadPane(folder.path,{side:folder.side,title:folder.title});
+    }
   }
 }
 
@@ -2821,6 +2921,16 @@ async function pasteClipboard() {
       await pasteAcrossSides(clipSide);
       return;
     }
+    if (side==="local") {
+      const move = tray.mode==="move";
+      const plan = await prepareLocal(api,tray.items,destination,move);
+      if (state.clipboard!==tray || side!==state.current.side || destination!==state.current.path) return;
+      if (!plan?.length) return;
+      await enqueueLocal(api,plan,destination,move);
+      const accepted = new Set(plan.map(item=>item.path));
+      tray.items = tray.items.filter(item=>!accepted.has(item.path));
+      return;
+    }
     const reservedNames = new Set(state.current.entries.map((entry) => entry.name));
     const endpoint = tray.mode === "move" ? "/api/move" : "/api/copy";
     const batch = [...tray.items];
@@ -2838,7 +2948,7 @@ async function pasteClipboard() {
   } finally {
     tray.busy = false;
     if (state.clipboard === tray && !tray.items.length) clearClipboard();
-    if (side === state.current.side && destination === state.current.path && sessionId === state.sessionId && !state.openingFolder) {
+    if (side !== "local" && side === state.current.side && destination === state.current.path && sessionId === state.sessionId && !state.openingFolder) {
       await loadPane(destination, {side, title, skipHistory: true});
     }
   }
@@ -3120,7 +3230,7 @@ function openServer(target,connect) {
 }
 async function connectWithBody(body, title = "", target = body) {
   if (pendingConnection) { toast("接続処理中です"); return null; }
-  if (state.sessionId && [...state.transfers.values()].some(job => ["queued","running"].includes(job.status))) {
+  if (state.sessionId && [...state.transfers.values()].some(job => job.direction!=="local" && ["queued","running"].includes(job.status))) {
     toast("転送が終わってから接続を切り替えてください"); return null;
   }
   pendingConnection = target;
@@ -3171,6 +3281,7 @@ async function disconnect() {
 function setViewMode(mode) {
   state.viewMode = mode;
   localStorage.setItem("filnio.viewMode", mode);
+  views.saveMode(mode);
   updateChrome();
   renderRows();
 }
@@ -3418,15 +3529,34 @@ function wire() {
     if (event.key==="Enter") submitPath();
     if (event.key==="Escape") {$("#pathbar").classList.remove("editing-path"); $("#editPath").focus();}
   });
-  const searchCommands = {
+  async function replayMove(action) {
+    try {
+      await api("/api/local/move-history",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
+      $("#refreshBtn").click();
+      void panes.peerRefresh();
+    } catch(error) { toast(error.message,true); }
+  }
+  const searchCommands = () => ({
+    ...(tabs.length>1 ? {
+      "現在のタブを閉じる":closeFolderTab,
+      "次のタブ":()=>switchTab((activeTab+1)%tabs.length),
+      "前のタブ":()=>switchTab((activeTab+tabs.length-1)%tabs.length)
+    } : {}),
+    ...(state.current.side==="local" ? {
+      "移動・名前変更を取り消す":()=>replayMove("undo"),
+      "移動・名前変更をやり直す":()=>replayMove("redo")
+    } : {}),
     "名前変更": () => renameSelection(selectedEntries()),
     "転送履歴": () => { state.transferTrayCollapsed = false; renderTransfers(); if (!state.transfers.size) toast("転送履歴はありません"); },
     "分割表示": panes.toggleSplit
-  };
+  });
+  organizer.bindCommands(searchCommands);
   for (const input of [nodes.searchInput, nodes.homeSearchInput]) {
     input.addEventListener("input", () => {
-      if (input === nodes.searchInput && input.value.startsWith(">")) {
-        input.setAttribute("list", "fileCommands");
+      if (input.value.startsWith(">") && !input.matches(":disabled")) {
+        const filter = input.value.slice(1);
+        input.value = state.query;
+        organizer.palette(filter);
         return;
       }
       input.removeAttribute("list");
@@ -3438,16 +3568,6 @@ function wire() {
       else renderHome();
     });
     input.addEventListener("keydown", event => {
-      if (event.key === "Enter" && input === nodes.searchInput && input.value.startsWith(">")) {
-        event.preventDefault();
-        const command = searchCommands[input.value.slice(1).trim()];
-        if (typeof command === "function" && Object.hasOwn(searchCommands, input.value.slice(1).trim())) {
-          input.value = state.query;
-          input.removeAttribute("list");
-          command();
-        }
-        return;
-      }
       if (event.key === "Escape") {
         resetSearch();
         if (state.current.side === "home") renderHome(); else renderRows();
@@ -3590,14 +3710,7 @@ function wire() {
       else if (event.ctrlKey && key==="tab") command=()=>switchTab((activeTab+(event.shiftKey?-1:1)+tabs.length)%tabs.length);
       else if (mod && key === "f") command = () => {const input = browsing ? nodes.searchInput : nodes.homeSearchInput; input.focus(); input.select();};
       else if (browsing && state.current.side === "local" && mod && (key==="z" || (!macKeys && key==="y"))) {
-        command = async () => {
-          const action = key==="y" || event.shiftKey ? "redo" : "undo";
-          try {
-            await api("/api/local/move-history",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
-            $("#refreshBtn").click();
-            void panes.peerRefresh();
-          } catch(error) { toast(error.message,true); }
-        };
+        command = () => replayMove(key==="y" || event.shiftKey ? "redo" : "undo");
       }
       else if (browsing && mod && event.shiftKey && key==="c" && state.selected.size) command = copySelectedPaths;
       else if (mod && key === "," && macKeys) command = openSettingsDialog;
@@ -3606,7 +3719,7 @@ function wire() {
       else if (macKeys && mod && event.shiftKey && key === "g" && browsing) command = () => {editPath();};
       else if (macKeys && mod && (event.code === "BracketLeft" || event.code === "BracketRight")) command = () => (event.code === "BracketLeft" ? nodes.backBtn : nodes.navForwardBtn).click();
       else if (browsing && ((macKeys && mod) || (!macKeys && event.altKey)) && key === "arrowup") command = () => loadPane(state.current.parent,{side:state.current.side});
-      else if (browsing && mod && ["1","2"].includes(key)) command = () => setViewMode(key === "1" ? "grid" : "list");
+      else if (browsing && mod && ["1","2","3","4"].includes(key)) command = () => setViewMode(["grid","list","columns","gallery"][Number(key)-1]);
       else if (browsing && state.selected.size && ((macKeys && mod && key === "i") || (!macKeys && event.altKey && key === "enter"))) command = () => showInfoSheet(selectedEntries());
       else if (macKeys && mod && key === "backspace" && browsing && state.selected.size) command = deleteSelected;
       else if (macKeys && mod && (key === "o" || key === "arrowdown") && browsing && state.selected.size === 1) command = () => openEntry(selectedEntries()[0]);
@@ -3617,6 +3730,8 @@ function wire() {
         tray.mode="move";
         try { await pasteClipboard(); } finally { if (state.clipboard===tray) tray.mode=previous; }
       };
+      else if (browsing && fileFocus && state.viewMode === "columns" && !mod && !event.altKey && !event.shiftKey &&
+        ["arrowleft","arrowright"].includes(key)) command = () => views.navigateColumn(key === "arrowright");
       else if (browsing && fileFocus && !mod && !event.altKey && ["arrowup","arrowdown","arrowleft","arrowright","home","end","pageup","pagedown"].includes(key)) command = () => focusFileByKey(key,event.shiftKey);
       if (command) { event.preventDefault(); if (!event.repeat || key.startsWith("arrow") || key.startsWith("page")) command(); return; }
     }
@@ -3721,14 +3836,20 @@ function wire() {
   });
 }
 
+const views = installViews({state,nodes,api,loadPane,setViewMode,saveSizes,renderRows,updateChrome,kindFor,
+  visibleEntries,selectedEntries,entryKey,openEntry,fileGlyph,icon,isImage,isVideo,mediaUrl,formatBytes,storageDescription});
 const panes = installPanes({state,nodes,api,loadPane,setSidebar,selectedEntries,captureView,toast,askConfirm,
   startTransfer,joinTargetPath,uniquePasteName,updateSelectionStatus,renderPreviewPane,
   connecting:()=>Boolean(pendingConnection),sessionRequest,applyTheme});
+const organizer = installOrganizer({state,nodes,api,toast,icon,renderRows,loadPane,openRecentPlace,closeSidebarOnNarrow,
+  mainCommands,entryCommands,selectionCommands,selectedEntries,clipboardActions,makeFolder,closeContextMenu,
+  runSearch:search=>updateDeepSearch.openSaved(search)});
 const updateDeepSearch = installDeepSearch({
+  organizer,
   state, nodes, fileGlyph, loadPane, resetSearch, renderRows, toggleSelection, entryKey, openEntry, toast
 });
 applyTheme();
-window.filnioFavorites.init({ api, openFolder: path => openLocation({path, label: titleFromPath(path)}), toast });
+window.filnioFavorites.init({ api, openFolder: path => openLocation({path, label: titleFromPath(path)}), toast, organizer });
 wire();
 setupPaneResizers();
 void setupAppearance();
@@ -3741,9 +3862,15 @@ loadBootstrap().then(panes.ready).catch((error) => toast(error.message, true));
 
 function storageDescription(entry) {
   const cloud = entry.cloud;
-  if (!cloud) return entry.providerManaged ? ({
-    online:"開くときにダウンロード", resident:"端末にダウンロード済み", keep:"端末に保持する設定"
-  }[entry.providerState] || "クラウド管理・端末の保存状態は未確認") : "";
+  if (!cloud) {
+    if (!entry.providerManaged) return "";
+    const availability = {online:"開くときにダウンロード",resident:"端末にダウンロード済み",keep:"オフライン用に保持する設定"};
+    const sync = {error:"同期エラー",warning:"同期の警告",paused:"同期を一時停止中",excluded:"同期対象外",
+      syncing:"同期中",fetching:"情報を取得中",pending:"同期保留",upload:"アップロード待ち",download:"ダウンロード待ち",
+      uploaded:"アップロード済み",uploading:"アップロード中",downloading:"ダウンロード中",conflict:"同期の競合"};
+    return (availability[entry.providerState] || "クラウド管理・端末の保存状態は未確認")+
+      " · "+(sync[entry.providerSync] || "同期状況は提供元で確認");
+  }
   const detail = cloud.error || (entry.type === "file" && Number.isFinite(cloud.cachedBytes)
     ? formatBytes(cloud.cachedBytes) + " / " + formatBytes(entry.size) : "");
   return [cloudLabel(cloud.state),detail].filter(Boolean).join(" · ");
@@ -3752,7 +3879,9 @@ function storageDescription(entry) {
 function storageIndicator(entry) {
   const label = storageDescription(entry);
   if (!label) return null;
-  const status = entry.cloud?.state || entry.providerState || "unknown";
+  const syncBadge = {error:"error",conflict:"conflict",warning:"error",excluded:"excluded",paused:"paused",
+    pending:"pending",syncing:"busy",fetching:"busy",uploading:"syncing",downloading:"fetching",upload:"pending",download:"pending"};
+  const status = entry.cloud?.state || syncBadge[entry.providerSync] || entry.providerState || "unknown";
   const badge = document.createElement("span");
   badge.className = "cloud-state";
   badge.dataset.state = status;
@@ -3765,6 +3894,8 @@ function storageIndicator(entry) {
     resident:"M8 14l3 3 5-6",local:"M8 14l3 3 5-6",
     fetching:"M8 14h8m-3-3 3 3-3 3",syncing:"M12 21V11m-4 4 4-4 4 4",
     conflict:"M12 10v4m0 3v.2",error:"M12 10v4m0 3v.2",
+    excluded:"M3 3l18 18",paused:"M10 11v8m4-8v8",pending:"M12 10v5l3 2",
+    busy:"M8 12h8l-2-2m2 7H8l2 2",
     unknown:"M6 17h12",folder:"M6 17h12"
   };
   const d = status === "pinned" || status === "keep"
@@ -3827,7 +3958,8 @@ async function refreshProviderFiles() {
     const rows = new Map(Array.from(nodes.fileRows.querySelectorAll(".file-entry"),row=>[row.dataset.key,row]));
     for (const entry of current.entries) {
       const next = updates.get(entry.path);
-      if (!next || entry.cloud || entry.providerState === next.providerState) continue;
+      if (!next || entry.cloud || (entry.providerState === next.providerState && entry.providerSync === next.providerSync)) continue;
+      entry.providerSync=next.providerSync;
       entry.providerState = next.providerState;
       const row = rows.get(entryKey(entry));
       if (row) row.querySelector(".cloud-state")?.replaceWith(storageIndicator(entry));

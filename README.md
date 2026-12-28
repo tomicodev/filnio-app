@@ -18,7 +18,7 @@
 AppleのCommand Line ToolsまたはXcodeとインターネット接続が必要です。ツールが入っていない場合はターミナルで `xcode-select --install` を実行し、インストールを完了してください。
 
 ```sh
-git clone --depth 1 --branch v0.6.3 https://github.com/tomicodev/filnio-app.git FILNIO
+git clone --depth 1 --branch v0.6.4 https://github.com/tomicodev/filnio-app.git FILNIO
 cd FILNIO
 sh desktop/scripts/build-local-mac.sh
 ```

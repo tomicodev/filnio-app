@@ -1,4 +1,4 @@
-"""Run both desktop suites with disposable loopback servers and isolated app state.
+"""Run desktop suites with disposable loopback servers and isolated app state.
 Requires asyncssh, pyftpdlib and pyopenssl in a QA virtual environment.
 """
 import datetime as dt
@@ -70,7 +70,7 @@ def main(root, report):
                    FILNIO_QA_FIXTURE_ROOT=config['root'],
                    FILNIO_QA_CONFIG=str(path))
         status = 0
-        for suite in ['integration-files', 'integration-transfers']:
+        for suite in ['integration-recovery', 'integration-files', 'integration-transfers']:
             env['FILNIO_QA_REPORT'] = str(report / (suite + '.json'))
             status |= subprocess.call(['node', str(SCRIPTS / (suite + '.mjs'))], env=env, timeout=480)
         return status
