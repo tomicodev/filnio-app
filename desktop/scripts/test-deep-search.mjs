@@ -92,6 +92,29 @@ try {
   }
   await delay(100);
   assert.equal(visits,1,"stopped before descending into child folders");
+  // A blocked provider must not hold the response open beyond the time limit.
+  const schedule = globalThis.setTimeout;
+  let unblock;
+  const slow = new Promise(resolve=>{unblock=resolve;});
+  let late;
+  fs.opendir = async (folder,...rest)=>{
+    if (folder===root) await slow;
+    late = await opendir(folder,...rest);
+    return late;
+  };
+  globalThis.setTimeout = (callback,ms,...args)=>schedule(callback,ms===60000?75:ms,...args);
+  try {
+    const partial = await read({path:root,query:"clip"});
+    assert.match(partial.limit,/制限時間/);
+    assert.equal(partial.scanned,0);
+  } finally {
+    globalThis.setTimeout = schedule;
+    unblock();
+  }
+  await delay(100);
+  assert(late);
+  await assert.rejects(async()=>late.read(),{code:"ERR_DIR_CLOSED"});
+  console.log("PASS provider stall deadline and late handle cleanup");
   console.log("PASS recursive and single-level names, duplicate paths, Unicode, link cycles, metadata-only, cap, cancellation");
 } finally {
   fs.opendir = opendir;
