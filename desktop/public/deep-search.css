@@ -1,0 +1,62 @@
+/* The scope button shares the existing search field, including narrow panes. */
+.toolbar .search-wrap { padding-inline: 9px 4px; gap: 4px; }
+.toolbar .search-wrap input { min-width: 0; flex: 1; text-overflow: ellipsis; }
+.toolbar #searchClearBtn { width: 25px; min-height: 26px; height: 26px; }
+#deepSearchBtn {
+  flex: none; padding-inline: 7px; min-height: 25px;
+  font-size: 11px; font-weight: 600; color: var(--primary); border-radius: 5px;
+}
+#deepSearchBtn:hover { background: var(--primary-soft); }
+#deepSearchBtn[hidden], #deepSearchExtend[hidden], #deepSearchStop[hidden] { display: none; }
+#deepSearchDialog {
+  width: min(660px,calc(100vw - 32px)); height: min(570px,calc(100vh - 48px));
+  background: var(--panel); color: var(--text); border: 1px solid var(--line);
+}
+#deepSearchDialog[open] { display: flex; flex-direction: column; }
+#deepSearchDialog header, .deep-controls, .deep-field, .deep-result { display: flex; align-items: center; }
+#deepSearchDialog header { justify-content: space-between; padding: 12px 14px 0 20px; }
+#deepSearchTitle { font-size: 17px; font-weight: 620; margin: 0; }
+#deepSearchClose { width: 34px; height: 34px; }
+#deepSearchPath {
+  padding: 0 20px; font-size: 12px; color: var(--muted);
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: none;
+}
+#deepSearchForm { padding: 15px 20px 0; }
+.deep-field { border-radius: 8px; padding: 0 10px; background: var(--bg); gap: 8px; }
+.deep-field:focus-within { outline: 2px solid var(--primary); }
+.deep-field .material-symbols-outlined { color: var(--muted); font-size: 20px; }
+#deepSearchInput { border: 0; }
+.deep-controls { margin-top: 12px; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.deep-controls [role="group"] { display: flex; background: var(--bg); border-radius: 8px; padding: 3px; }
+.deep-controls button, .deep-reveal { font-size: 12px; padding-inline: 10px; min-height: 30px; }
+.deep-controls [aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-strong); font-weight: 600; }
+#deepSearchStop, #deepSearchExtend, .deep-reveal { color: var(--primary); }
+#deepSearchStatus { padding: 10px 20px; margin: 0; color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line); }
+#deepSearchResults { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 6px 9px; }
+.deep-result { border-radius: 7px; padding-right: 4px; }
+.deep-result:hover { background: var(--surface); }
+.deep-open { min-width: 0; flex: 1; justify-content: flex-start; text-align: left; padding: 8px 11px; gap: 11px; }
+.deep-open .file-glyph { flex: none; }
+.deep-open > span:last-child { display: grid; gap: 3px; min-width: 0; }
+.deep-open strong, .deep-open small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.deep-open strong { font-weight: 550; }
+.deep-open small { color: var(--muted); font-size: 12px; direction: rtl; text-align: left; }
+.deep-result time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; margin-inline: 6px; white-space: nowrap; }
+@media (max-width: 535px) { .deep-result time { display: none; } }
+.deep-reveal { flex: none; }
+@media (max-width: 480px) {
+  .deep-controls button, .deep-reveal { padding-inline: 6px; }
+  .deep-open { padding-inline: 5px; gap: 6px; }
+  .deep-open strong { font-size: 13px; }
+  #deepSearchDialog header { padding: 5px 8px 0 12px; }
+  #deepSearchPath { padding-inline: 12px; }
+  #deepSearchResults { padding-inline: 6px; }
+  #deepSearchDialog { width: calc(100vw - 16px); }
+  #deepSearchForm, #deepSearchStatus { padding-inline: 12px; }
+}
+@media (max-height: 380px) {
+  #deepSearchDialog { height: calc(100vh - 16px); max-height: none; overflow-y: auto; }
+  #deepSearchForm { padding-top: 5px; }
+  #deepSearchStatus { padding-block: 4px; }
+  #deepSearchResults { min-height: 66px; }
+}

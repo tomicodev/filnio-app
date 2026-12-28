@@ -9,6 +9,9 @@
     <link rel="stylesheet" href="/styles.css?v=20261228-list" />
     <link rel="stylesheet" href="/library.css?v=20261228-list" />
     <link rel="stylesheet" href="/favorites.css?v=20261228-list" />
+    <link rel="stylesheet" href="/deep-search.css" />
+    <link rel="stylesheet" href="/batch-rename.css" />
+    <link rel="stylesheet" href="/panes.css" />
   </head>
   <body>
     <div class="app" id="app">
@@ -58,11 +61,16 @@
             <datalist id="fileCommands"><option value=">名前変更"></option><option value=">転送履歴"></option><option value=">分割表示"></option></datalist>
             <input id="searchInput" type="search" placeholder="名前で検索 / > で操作" aria-label="このフォルダ内を検索" />
             <button id="searchClearBtn" class="icon-btn hidden" aria-label="検索を解除"><span class="material-symbols-outlined">close</span></button>
+            <button id="deepSearchBtn" type="button" aria-haspopup="dialog" aria-label="サブフォルダを含めて検索" hidden>配下も検索</button>
           </div>
           <button id="favoriteToggle" type="button" class="icon-btn" hidden aria-label="お気に入りに追加"></button>
           <button id="refreshBtn" class="icon-btn" title="更新" aria-label="更新"><span class="material-symbols-outlined">refresh</span></button>
           <button class="icon-btn" id="appearanceBtn" popovertarget="appearancePanel" title="表示オプション" aria-label="表示オプション"><span class="material-symbols-outlined">tune</span></button>
           <button id="viewToggleBtn" class="icon-btn" title="表示切替" aria-label="表示切替"><span class="material-symbols-outlined">grid_view</span></button>
+          <button id="paneSwap" class="icon-btn" title="左右を入れ替える" aria-label="左右を入れ替える" hidden><span class="material-symbols-outlined">swap_horiz</span></button>
+          <button id="splitToggle" class="icon-btn" title="左右に分割" aria-label="左右に分割" aria-pressed="false">
+            <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M10 3v14"/><path d="M12 5h4v10h-4z" fill="currentColor" opacity=".35" stroke="none"/></svg>
+          </button>
           <button id="moreBtn" class="icon-btn" title="その他" aria-label="その他"><span class="material-symbols-outlined">more_vert</span></button>
         </header>
 
@@ -115,6 +123,7 @@
               <button type="button" class="head-cell" data-sort="kind">種類<span class="sort-arrow material-symbols-outlined"></span></button>
             </div>
             <div id="fileRows" class="file-list" tabindex="-1"></div>
+            <div id="paneActions" hidden><span></span><button id="paneCopy" type="button" disabled>コピー</button><button id="paneMove" type="button" disabled>移動</button></div>
             <footer class="statusbar" id="statusbar" role="status" aria-atomic="true"></footer>
           </section>
           <aside id="previewPane" class="preview-pane" aria-label="プレビュー"></aside>
@@ -123,6 +132,30 @@
       </main>
       <div id="sidebarResizer" class="pane-resizer" title="ドラッグで幅を変更 / ダブルクリックで既定幅"></div>
     </div>
+
+    <dialog id="deepSearchDialog" aria-labelledby="deepSearchTitle">
+      <header>
+        <h2 id="deepSearchTitle">名前で検索</h2>
+        <button id="deepSearchClose" type="button" class="icon-btn" aria-label="検索を閉じる"><span class="material-symbols-outlined">close</span></button>
+      </header>
+      <div id="deepSearchPath"></div>
+      <form id="deepSearchForm">
+        <div class="deep-field">
+          <span class="material-symbols-outlined" aria-hidden="true">search</span>
+          <input id="deepSearchInput" type="search" maxlength="255" placeholder="ファイル名やフォルダ名" aria-label="ファイル名やフォルダ名" autocomplete="off" autofocus />
+        </div>
+        <div class="deep-controls">
+          <div role="group" aria-label="検索範囲">
+            <button type="button" id="deepSearchHere" aria-pressed="false">この階層のみ</button>
+            <button type="button" id="deepSearchTree" aria-pressed="true">サブフォルダを含む</button>
+          </div>
+          <button type="button" id="deepSearchExtend" title="最大100万項目・3分間で再検索し、最大2,000件を表示" hidden>範囲を広げて再検索</button>
+          <button type="button" id="deepSearchStop" hidden>中止</button>
+        </div>
+      </form>
+      <p id="deepSearchStatus" role="status"></p>
+      <div id="deepSearchResults" role="list" aria-label="検索結果"></div>
+    </dialog>
 
     <dialog id="connectDialog">
       <form id="connectForm" method="dialog" class="connect-dialog">
@@ -253,6 +286,9 @@
           <span>Delete / ⌘⌫</span><span>削除の確認を開く</span>
           <span>Alt + Enter / ⌘I</span><span>選択した項目の情報</span>
           <span>Space / Esc</span><span>プレビューを開く・閉じる。開いたまま矢印キーで前後の項目へ</span>
+          <span>F6</span><span>左右に分割 / 反対側にフォーカスを移す</span>
+          <span>Ctrl・⌘ + Shift + F</span><span>サブフォルダを含めて検索</span>
+          <span>複数選択で F2 / MacのReturn</span><span>一括で名前を変更</span>
           <span>F5 / Ctrl・⌘ + R</span><span>フォルダを更新</span>
           <span>Alt + ← → / ⌘[ ]</span><span>履歴を戻る・進む。横スワイプとマウスの戻る・進むにも対応</span>
           <span>Alt + ↑ / ⌘↑</span><span>親フォルダへ</span>

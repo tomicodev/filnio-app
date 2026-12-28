@@ -1,4 +1,7 @@
+import {installPanes} from "./panes.js";
 import {inspectFile} from "./quick-preview.js";
+import {showBatchRename} from "./batch-rename.js";
+import {installDeepSearch} from "./deep-search.js";
 const state = {
   sessionId: "",
   remoteLabel: "",
@@ -538,7 +541,7 @@ function newFolderTab() {
   activateTab(tabs.length-1);
 }
 function closeFolderTab() {
-  if (tabs.length===1) {window.close();return;}
+  if (tabs.length===1) { if (panes.active()) panes.toggleSplit(); else window.close(); return; }
   tabs.splice(activeTab,1); activateTab(Math.min(activeTab,tabs.length-1));
 }
 function closeTabAt(index) {
@@ -609,10 +612,12 @@ function setSidebar(open) {
 }
 
 function closeSidebarOnNarrow() {
-  if (window.matchMedia("(max-width: 1180px)").matches) setSidebar(false);
+  if (panes.active() || window.matchMedia("(max-width: 1180px)").matches) setSidebar(false);
 }
 
 function updateChrome() {
+  panes.update();
+  updateDeepSearch();
   const isHome = state.current.side === "home";
   window.filnioFavorites.update(state.current.side, state.current.path);
   nodes.homeView.classList.toggle("hidden", !isHome);
@@ -693,6 +698,7 @@ function renderBreadcrumb() {
     }
     return button;
   }));
+  if (panes.active()) nodes.breadcrumb.scrollLeft = nodes.breadcrumb.scrollWidth;
 }
 
 function recentIcon(place) {
@@ -933,6 +939,7 @@ function fileSizeTotal(entries) {
 }
 
 function updateSelectionStatus() {
+  panes.update();
   syncFileCommands();
   const entries = visibleEntries();
   const folders = entries.filter((entry) => entry.type === "directory").length;
@@ -1188,6 +1195,7 @@ function setClipboard(items, mode) {
       type: entry.type
     }))
   };
+  panes.shareClip();
   clearSelection();
   updateSelectionStatus();
   toast(`${mode === "move" ? "移動" : "コピー"}: ${items.length}件`);
@@ -1195,6 +1203,7 @@ function setClipboard(items, mode) {
 
 function clearClipboard() {
   state.clipboard = { items: [], mode: "" };
+  panes.shareClip();
   updateSelectionStatus();
   renderPreviewPane();
   toast("クリップボードをクリアしました");
@@ -1227,14 +1236,15 @@ function applyTransferJob(job) {
 }
 
 async function onTransferSettled(job) {
+  if (panes.active()) void panes.peerRefresh();
   if (job.status === "completed") {
     toast(`${job.label}: ${job.fileCount}件 完了`);
-    if (job.move || destinationIsCurrent(job)) {
+    if (currentSideCanPaste() && (job.move || destinationIsCurrent(job))) {
       await loadPane(state.current.path, { side: state.current.side, title: state.current.title, skipRecent: true });
     }
   } else if (job.status === "error") {
     toast(`${job.label} 失敗: ${job.error || "不明なエラー"}`, true);
-    if (job.phase === "cleaning" || (job.doneCount && destinationIsCurrent(job))) {
+    if (currentSideCanPaste() && (job.phase === "cleaning" || (job.doneCount && destinationIsCurrent(job)))) {
       await loadPane(state.current.path, { side: state.current.side, title: state.current.title, skipRecent: true });
     }
   } else if (job.status === "canceled") {
@@ -1243,7 +1253,7 @@ async function onTransferSettled(job) {
 }
 
 function destinationIsCurrent(job) {
-  return job.direction === "upload" ? state.current.side === "remote" : state.current.side === "local";
+  return job.destinationDir === state.current.path && (job.direction === "upload" ? state.current.side === "remote" : state.current.side === "local");
 }
 
 async function startTransfer({ direction, items, destinationDir, label, move = false }) {
@@ -1778,6 +1788,7 @@ async function loadPane(path, options = {}) {
     if (request !== state.paneRequest) return;
     state.openingFolder = false;
     const changed = state.current.side !== side || state.current.path !== payload.path;
+    if (!changed && !options.peerRefresh) panes.samePath();
     if (!options.skipHistory && changed) {
       pushCurrentHistory();
     }
@@ -1814,6 +1825,7 @@ async function loadPane(path, options = {}) {
     if (request !== state.paneRequest) return;
     state.openingFolder = false;
     syncFileCommands();
+    panes.update();
     toast(error.message, true);
   }
 }
@@ -2329,6 +2341,7 @@ function showEntryActions(entry, anchor) {
   showActions(entry.name, [
     ...archiveActions([entry]),
     ...cloudActions([entry]),
+    ...panes.menu([entry]),
     [entry.type === "directory" || isImage(entry) || isVideo(entry) || isAudio(entry) || isText(entry) || fileExt(entry) === "pdf" ? "開く" : state.current.side === "local" ? "既定のアプリで開く" : "ダウンロードして開く", () => openEntry(entry)],
     ...(entry.type === "directory" ? [["新しいタブで開く", () => openFolderTab(entry)]] : []),
     ...(entry.type === "directory" && state.current.side === "local" ? [window.filnioFavorites.action(entry.path)] : []),
@@ -2361,6 +2374,7 @@ function showMainActions(anchor) {
   const selected = selectedEntries();
   const actions = [
     ["新しいタブ", newFolderTab],
+    [panes.active() ? "分割表示を終了" : "左右に分割", panes.toggleSplit],
     ["表示: リスト", () => setViewMode("list")],
     ["表示: グリッド", () => setViewMode("grid")],
     ["すべて選択", selectAllVisible],
@@ -2494,12 +2508,26 @@ function showFolderActions(anchor) {
   ], anchor);
 }
 
+function renameSelection(items) {
+  if (items.length === 1) return renameEntry(items[0]);
+  if (!items.length) return toast("項目を選択してください");
+  const current = state.current;
+  if (current.side !== "local") return toast("接続先では1件ずつ名前を変更してください");
+  showBatchRename({items,current,api,toast,refresh:()=>{
+    if (state.current.side === "local" && state.current.path === current.path) {
+      return loadPane(current.path,{side:"local",title:current.title,skipRecent:true});
+    }
+  }});
+}
+
 function showSelectionActions(anchor) {
   const selected = selectedEntries();
   if (!selected.length) return;
   if (selected.length === 1) return showEntryActions(selected[0], anchor);
   showActions(selected.length+"件選択", [
     ...archiveActions(selected), ...cloudActions(selected),
+    ...panes.menu(selected),
+    ...(state.current.side === "local" ? [["一括で名前を変更",()=>renameSelection(selected)]] : []),
     ["コピー", () => setClipboard(selected,"copy")],
     ["移動", () => setClipboard(selected,"move")],
     ["情報", () => showInfoSheet(selected)],
@@ -2777,6 +2805,7 @@ async function pasteClipboard() {
     toast("この場所には貼り付けできません", true);
     return;
   }
+  if (panes.passPaste()) return;
   const clipSide = state.clipboard.items[0].side;
   if (clipSide === "remote" && state.clipboard.sessionId !== state.sessionId) {
     toast("転送元に接続し直してファイルを選択してください", true);
@@ -3390,9 +3419,9 @@ function wire() {
     if (event.key==="Escape") {$("#pathbar").classList.remove("editing-path"); $("#editPath").focus();}
   });
   const searchCommands = {
-    "名前変更": () => { const selected = selectedEntries(); if (selected.length === 1) renameEntry(selected[0]); else toast("1件選択してください"); },
+    "名前変更": () => renameSelection(selectedEntries()),
     "転送履歴": () => { state.transferTrayCollapsed = false; renderTransfers(); if (!state.transfers.size) toast("転送履歴はありません"); },
-    "分割表示": () => { if (state.clipboard.items.length) toggleSourcePane(); else toast("コピーまたは移動する項目を選択してください"); }
+    "分割表示": panes.toggleSplit
   };
   for (const input of [nodes.searchInput, nodes.homeSearchInput]) {
     input.addEventListener("input", () => {
@@ -3566,6 +3595,7 @@ function wire() {
           try {
             await api("/api/local/move-history",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
             $("#refreshBtn").click();
+            void panes.peerRefresh();
           } catch(error) { toast(error.message,true); }
         };
       }
@@ -3624,10 +3654,10 @@ function wire() {
       $("#refreshBtn").click();
       return;
     }
-    if (!editing && event.key === "F2" && browsing && state.selected.size === 1) {
+    if (!editing && browsing && state.selected.size &&
+        (event.key === "F2" || (macKeys && event.key === "Enter" && state.selected.size > 1 && target.closest("#fileRows")))) {
       event.preventDefault();
-      const [entry] = selectedEntries();
-      if (entry) renameEntry(entry);
+      renameSelection(selectedEntries());
       return;
     }
     if (!editing && !event.metaKey && !event.ctrlKey && event.key === "Backspace" && browsing && state.current.parent && state.current.parent !== state.current.path) {
@@ -3691,6 +3721,12 @@ function wire() {
   });
 }
 
+const panes = installPanes({state,nodes,api,loadPane,setSidebar,selectedEntries,captureView,toast,askConfirm,
+  startTransfer,joinTargetPath,uniquePasteName,updateSelectionStatus,renderPreviewPane,
+  connecting:()=>Boolean(pendingConnection),sessionRequest,applyTheme});
+const updateDeepSearch = installDeepSearch({
+  state, nodes, fileGlyph, loadPane, resetSearch, renderRows, toggleSelection, entryKey, openEntry, toast
+});
 applyTheme();
 window.filnioFavorites.init({ api, openFolder: path => openLocation({path, label: titleFromPath(path)}), toast });
 wire();
@@ -3698,10 +3734,10 @@ setupPaneResizers();
 void setupAppearance();
 setupDragAndDrop();
 setupFileGestures();
-connectTransferStream();
+if (!panes.child) connectTransferStream();
 setSidebar(window.matchMedia("(min-width: 1181px)").matches);
 syncProtocolFields();
-loadBootstrap().catch((error) => toast(error.message, true));
+loadBootstrap().then(panes.ready).catch((error) => toast(error.message, true));
 
 function storageDescription(entry) {
   const cloud = entry.cloud;

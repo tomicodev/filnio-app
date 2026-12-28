@@ -1,6 +1,6 @@
 {
   "name": "filnio",
-  "version": "0.6.4-rc.1",
+  "version": "0.6.4-rc.2",
   "description": "FILNIO desktop file manager for local and remote places.",
   "author": "local",
   "private": true,
@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node server.js",
     "app": "electron .",
-    "smoke": "node scripts/smoke-desktop.mjs && node scripts/test-sftp-identity.mjs && node scripts/test-managed-storage.mjs && node scripts/test-archives.mjs && node --test scripts/test-mac-compatibility.mjs",
+    "smoke": "node scripts/smoke-desktop.mjs && node scripts/test-deep-search.mjs && node --test scripts/test-batch-rename.mjs && node scripts/test-sftp-identity.mjs && node scripts/test-managed-storage.mjs && node scripts/test-archives.mjs && node --test scripts/test-mac-compatibility.mjs",
     "make-icon": "node scripts/make-icon.mjs",
     "dist": "electron-builder --dir",
     "dist:win": "npm ci --omit=optional && electron-builder --win portable --publish never",

@@ -48,9 +48,10 @@ try {
   assert.equal(process.env.FILEHUB_ALLOW_LAN, undefined);
   assert.equal(process.env.LIFEOS_BASE_URL, undefined);
   assert.equal(process.env.FILEHUB_FFMPEG, undefined);
-  for (const route of ["/", "/compat", "/index.html"]) {
+  for (const route of ["/", "/compat", "/index.html", "/compat/pane"]) {
     const result = await one.auth(route);
     assert.equal(result.status, 200);
+    assert.equal(result.headers.get("x-frame-options"),route==="/compat/pane" ? "SAMEORIGIN" : "DENY");
     const html = await result.text();
     assert(html.includes('id="compatStop"') && html.includes('src="/app.js'));
     assert(html.includes('id="rememberCredentialsToggle" disabled') && html.includes('id="saveServerBtn" disabled'));

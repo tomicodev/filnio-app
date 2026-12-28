@@ -145,6 +145,10 @@ export async function startMacCompat({home = os.homedir(), openBrowser = openOnM
   }
   // These routes run after the same host and access-token checks as the API.
   fileHub.app.get("/compat", (_req, res) => res.type("html").send(page));
+  fileHub.app.get("/compat/pane", (_req,res) => {
+    res.setHeader("X-Frame-Options","SAMEORIGIN");
+    res.type("html").send(page);
+  });
   fileHub.app.post("/api/compat/stop", (req, res) => {
     if (req.headers.origin !== origin || req.headers["x-filnio-exit"] !== "yes") return res.sendStatus(403);
     res.setHeader("Set-Cookie", cookieName + "=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");

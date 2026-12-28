@@ -1,0 +1,36 @@
+#batchRenameDialog {
+  width:min(700px,calc(100vw - 28px)); max-height:calc(100vh - 28px);
+  background:var(--panel); color:var(--text); overflow:auto;
+}
+#batchRenameDialog[open] { display:flex; flex-direction:column; }
+#batchRenameDialog [hidden] { display:none; }
+#batchRenameDialog header { padding:20px 20px 0; }
+#batchRenameDialog h2 { font-size:18px; margin:0; font-weight:600; }
+#batchRenameDialog p { font-size:13px; color:var(--muted); margin:6px 0 0; }
+#batchRenameDialog fieldset {
+  border:none; min-width:0; display:flex; gap:12px; margin:0;
+  flex-wrap:wrap; padding:16px 20px;
+}
+#batchRenameDialog fieldset > div { display:flex; flex:3 1 240px; gap:12px; }
+#batchRenameDialog label {
+  display:grid; gap:6px; color:var(--muted); font-size:12px; flex:1; min-width:0;
+}
+#batchRenameDialog fieldset > label { flex:1 1 140px; }
+#batchRenameDialog :is(input,select) {
+  height:36px; padding:4px 8px; border:1px solid var(--line-strong);
+  background:var(--panel); color:var(--text); border-radius:var(--radius-sm); font-size:14px;
+}
+#batchRenameDialog :is(input,select):focus { border-color:var(--primary); }
+#batchRenameDialog .batch-preview {
+  overflow:auto; min-height:100px; max-height:46vh; margin:0 20px;
+  border:1px solid var(--line); border-radius:var(--radius-md);
+}
+#batchRenameDialog table { width:100%; table-layout:fixed; border-spacing:0; font-size:13px; }
+#batchRenameDialog :is(th,td) { padding:10px; text-align:left; }
+#batchRenameDialog th { position:sticky; top:0; background:var(--surface); font-weight:600; }
+#batchRenameDialog td { border-top:1px solid var(--line); vertical-align:top; overflow-wrap:anywhere; white-space:pre-wrap; }
+#batchRenameDialog td:first-child { color:var(--muted); }
+#batchRenameDialog small:not(:empty) { display:block; font-size:12px; margin-top:4px; }
+#batchRenameDialog .batch-error { color:var(--danger); }
+#batchRenameDialog footer { display:flex; flex-wrap:wrap; justify-content:end; gap:8px; padding:16px 20px; align-items:center; }
+#batchRenameStatus { margin-inline-end:auto; min-width:0; font-size:13px; overflow-wrap:anywhere; }

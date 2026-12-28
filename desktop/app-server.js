@@ -606,6 +606,16 @@ export function createFILNIOServer({
     const item = await fs.lstat(target,{bigint:true});
     return item.ino ? [item.dev,item.ino,item.birthtimeNs].join("/") : null;
   }
+  async function identityAfterMove(before,target) {
+    if (!before || process.platform !== "win32") return before;
+    // NTFS can give a renamed item the creation time of a recently deleted
+    // destination. Only accept that change when volume and file ID still match.
+    // On a race or inaccessible destination the move succeeded, but don't
+    // register an undo/redo operation for a potentially different item.
+    const after = await moveIdentity(target).catch(()=>null);
+    const fileId = before.slice(0,before.lastIndexOf("/") + 1);
+    return after?.startsWith(fileId) ? after : null;
+  }
   async function moveLocal(from,to,replay) {
     if (moving) throw Error("ほかの移動が終わってから実行してください。");
     moving = true;
@@ -619,13 +629,16 @@ export function createFILNIOServer({
         const previous = replay === "undo" ? item.from : item.to;
         if (await moveIdentity(current) !== item.identity) throw Error("項目が置き換わっています。元の場所を確認してください。");
         await renameLocalWithoutOverwrite(current,previous);
-        source.pop(); next.push(item);
+        source.pop();
+        const identity = await identityAfterMove(item.identity,previous);
+        if (identity) next.push({...item,identity});
       } else {
         const origin = localTarget(from), destination = localTarget(to);
         if (origin === destination) return;
-        const identity = await moveIdentity(origin);
+        const originalIdentity = await moveIdentity(origin);
         await renameLocalWithoutOverwrite(origin,destination);
         redoMoves.length = 0;
+        const identity = await identityAfterMove(originalIdentity,destination);
         if (identity) {
           undoMoves.push({from:origin,to:destination,identity});
           if (undoMoves.length>100) undoMoves.shift();
@@ -1968,6 +1981,98 @@ export function createFILNIOServer({
     catch(error) { res.status(409).json({error:error.message}); }
   });
 
+  // Traverse names and directory attributes only. Never open a result to identify
+  // its contents, generate a thumbnail or populate a cloud cache.
+  app.post("/api/local/search", async (req, res) => {
+    const {path: root, query, recursive = true, extended = false} = req.body || {};
+    if (typeof root !== "string" || !path.isAbsolute(root) || root.includes("\0") ||
+        typeof query !== "string" || !query.trim() || query.length > 255 ||
+        typeof recursive !== "boolean" || typeof extended !== "boolean") {
+      return res.status(400).json({error:"検索するフォルダと名前を確認してください。"});
+    }
+    const base = localTarget(root);
+    const fold = name => name.normalize("NFC").toLowerCase();
+    const needle = fold(query.trim());
+    const start = Date.now();
+    // Bound the live frontier rather than permanently excluding children after a
+    // fixed number of *visited* directories. Release processed path references.
+    const pending = [base];
+    const budget = extended ? {ms:180000,items:1000000,hits:2000,folders:100000}
+                            : {ms:60000,items:200000,hits:500,folders:20000};
+    let busyTree = false;
+    let batch = [], scanned = 0, matched = 0, skipped = 0, lastUpdate = 0;
+    let limit = "";
+    res.set({"Content-Type":"application/x-ndjson; charset=utf-8","Cache-Control":"no-store"});
+    const send = async (done = false, error = "") => {
+      if (res.destroyed) return;
+      const line = JSON.stringify({entries:batch,scanned,matched,skipped,done,limit,error});
+      batch = [];
+      lastUpdate = Date.now();
+      if (!res.write(line + "\n") && !res.destroyed) {
+        await new Promise(resolve => {
+          const resume = () => {
+            res.off("drain",resume);
+            res.off("close",resume);
+            resolve();
+          };
+          res.once("drain",resume);
+          res.once("close",resume);
+        });
+      }
+    };
+    await send();
+    while (pending.length && !res.destroyed && !limit) {
+      if (Date.now()-start >= budget.ms) {
+        limit = "検索範囲の上限に達しました。フォルダを絞ってください。";
+        break;
+      }
+      const parent = pending.pop();
+      try {
+        // Do not follow links discovered inside the tree, including junctions.
+        if (parent !== base && (await fs.lstat(parent)).isSymbolicLink()) continue;
+        const dir = await fs.opendir(parent);
+        for await (const item of dir) {
+          if (res.destroyed) return;
+          if (scanned >= budget.items || Date.now() - start >= budget.ms) {
+            limit = "検索範囲の上限に達しました。フォルダを絞ってください。";
+            break;
+          }
+          scanned++;
+          const directory = item.isDirectory();
+          if (item.isSymbolicLink() || (!directory && !item.isFile())) continue;
+          const fullPath = path.join(parent,item.name);
+          if (directory && recursive) {
+            if (pending.length < budget.folders) pending.push(fullPath);
+            else { skipped++; busyTree = true; }
+          }
+          if (fold(item.name).includes(needle)) {
+            const meta = await fs.lstat(fullPath).catch(()=>null);
+            if (meta?.isSymbolicLink()) continue;
+            batch.push({name:item.name,path:fullPath,parent,relativeParent:path.relative(base,parent),
+              modifiedAt:meta?.mtime || null,type:directory ? "directory" : "file"});
+            if (++matched === budget.hits) {
+              limit = "先頭" + budget.hits + "件を表示しています。名前を絞ってください。";
+              break;
+            }
+          }
+          if (batch.length >= 32 || Date.now() - lastUpdate >= 150) await send();
+        }
+      } catch {
+        if (parent === base) {
+          await send(true,"フォルダを開けません。場所とアクセス権を確認してください。");
+          res.end();
+          return;
+        }
+        skipped++;
+      }
+    }
+    if (!res.destroyed) {
+      if (busyTree && !limit) limit = "未検索のフォルダがあります。";
+      await send(true);
+      res.end();
+    }
+  });
+
   app.get("/api/local/list", async (req, res) => {
     const target = localTarget(req.query.path);
     try {
@@ -2173,7 +2278,10 @@ export function createFILNIOServer({
         if (!session) return;
         await copyRemoteItem(session, req.body.from, req.body.to, req.body.type);
       } else {
-        await fs.cp(localTarget(req.body.from), localTarget(req.body.to), {
+        // fs.cp merges directories even with errorOnExist. Reject a conflicting root first.
+        const destination = localTarget(req.body.to);
+        await requireLocalSpace(destination);
+        await fs.cp(localTarget(req.body.from), destination, {
           recursive: req.body.type === "directory",
           errorOnExist: true,
           force: false

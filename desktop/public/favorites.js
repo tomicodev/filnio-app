@@ -176,6 +176,7 @@
       paths = result.paths.filter(localPath);
       ready = true;
       render();
+      if (writing) window.dispatchEvent(new Event("favorites-changed"));
       if (moveTo !== undefined) section.querySelectorAll(".favorite-open")[moveTo]?.focus();
       else if (writing) toast(pin ? "お気に入りに追加しました" : "お気に入りから外しました");
     } catch (error) {
@@ -217,5 +218,5 @@
     return save();
   }
 
-  window.filnioFavorites = {init, update, action, pinFolders};
+  window.filnioFavorites = {init, update, action, pinFolders, reload:()=>save()};
 })();
