@@ -19,7 +19,7 @@ if [ -z "$team" ] || [ "$team" = "not set" ]; then
   exit 1
 fi
 test "$(codesign -dv --verbose=4 "$image" 2>&1 | sed -n 's/^TeamIdentifier=//p')" = "$team"
-for helper in filnio-engine filnio-mount; do
+for helper in filnio-engine filnio-mount filnio-metadata; do
   executable="$app/Contents/Resources/nas/$helper"
   lipo "$executable" -verify_arch arm64 x86_64
   codesign --verify --strict "$executable"

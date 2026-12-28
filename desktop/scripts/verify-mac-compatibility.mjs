@@ -99,7 +99,7 @@ function inspect(app) {
     return "Frameworks/" + name + ".app/Contents/MacOS/" + name;
   });
   for (const path of ["MacOS/FILNIO", framework + "Electron Framework", ...helpers,
-    "Resources/nas/filnio-engine", "Resources/nas/filnio-mount"]) {
+    "Resources/nas/filnio-engine", "Resources/nas/filnio-mount", "Resources/nas/filnio-metadata"]) {
     if (!binaries.some(item => item.path === path)) throw Error("Missing Mach-O binary " + path);
   }
   const result = {version:pkg.version, electron, minimum, declared, arches, binaries, bundleTargets};

@@ -95,7 +95,7 @@ try {
     await wait(()=>evaluate("fetch('/api/locations').then(r=>r.json()).then(x=>x.locations.some(l=>l.label==='Google Drive QA'))"),"Google Drive location");
     const providerPath = path.join(home,"Library","CloudStorage","GoogleDrive-QA");
     const listUrl = "/api/local/list?" + new URLSearchParams({path:providerPath});
-    assert(await evaluate("fetch("+JSON.stringify(listUrl)+").then(r=>r.json()).then(x=>x.entries.some(e=>e.name==='Shared.txt' && e.providerManaged && !e.cloud))"));
+    assert(await evaluate("fetch("+JSON.stringify(listUrl)+").then(r=>r.json()).then(x=>x.entries.some(e=>e.name==='Shared.txt' && e.providerManaged && e.providerState==='resident' && e.addedAt && !e.cloud))"));
     if (process.env.FILNIO_QA_NAS === "1") {
       await wait(()=>evaluate("!document.querySelector('#managedStorage').classList.contains('hidden') && document.querySelector('#managedStorage button')?.disabled===false"),"configured NAS drive in packaged renderer");
       assert(await evaluate("fetch('/api/storage').then(r=>r.json()).then(s=>s.available && s.canSetupMac && s.cacheLimit>0)"));
@@ -124,8 +124,20 @@ try {
   await evaluate("document.querySelector('#favoriteToggle').click()");
   await wait(()=>evaluate("document.querySelector('#favoriteList [aria-current=location]') && document.querySelector('#favoriteToggle').getAttribute('aria-pressed')==='true'"),"favorite saved");
   await evaluate("document.querySelector('#favoriteToggle').click()");
-  await wait(()=>evaluate("document.querySelector('#favoriteList').hidden && document.querySelector('#favoriteToggle').getAttribute('aria-pressed')==='false'"),"favorite removed");
+  await wait(()=>evaluate("document.querySelector('#favoriteList .favorite-hint') && document.querySelector('#favoriteToggle').getAttribute('aria-pressed')==='false'"),"favorite removed");
   const testFolder="document.querySelector('#fileRows [title=Footage]')";
+  await evaluate("(()=>{const row="+testFolder+",dataTransfer=new DataTransfer();row.dispatchEvent(new DragEvent('dragstart',{bubbles:true,dataTransfer}));document.querySelector('#favoriteList').dispatchEvent(new DragEvent('drop',{bubbles:true,dataTransfer}));row.dispatchEvent(new DragEvent('dragend',{bubbles:true,dataTransfer}));})()");
+  await wait(()=>evaluate("document.querySelector('.favorite-open strong')?.textContent==='Footage'"),"drag folder into favorites");
+  await evaluate("document.querySelector('#favoriteToggle').click()");
+  await wait(()=>evaluate("document.querySelectorAll('.favorite-open').length===2"),"second favorite");
+  await evaluate("document.querySelector('.favorite-open').dispatchEvent(new KeyboardEvent('keydown',{altKey:true,key:'ArrowDown',bubbles:true}))");
+  await wait(()=>evaluate("document.querySelectorAll('.favorite-open strong')[1]?.textContent==='Footage'"),"favorite reorder");
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(home,".filnio","favorites.json"),"utf8")),[downloads,path.join(downloads,"Footage")]);
+  await evaluate("document.querySelector('#favoriteToggle').click()");
+  await wait(()=>evaluate("document.querySelectorAll('.favorite-open').length===1"),"unpin current");
+  await evaluate("document.querySelector('.favorite-remove').click()");
+  await wait(()=>evaluate("!document.querySelector('.favorite-open')"),"remove favorite without deleting folder");
+  assert((await fs.stat(path.join(downloads,"Footage"))).isDirectory());
   const firstArchive="document.querySelector('#fileRows [title=\"Archive A.zip\"]')";
   const addSelection=".dispatchEvent(new MouseEvent('click',{bubbles:true,"+(isMac?"metaKey":"ctrlKey")+":true}))";
   for (const mode of ["list","grid"]) {
@@ -420,6 +432,75 @@ try {
   await evaluate("document.querySelector('#categoryGrid button').click()");
   await wait(()=>evaluate("!document.querySelector('#workspace').classList.contains('hidden')"),"resume from Home");
   console.log("PASS packaged launch, Downloads, file list, text preview, return to folder");
+  await evaluate("document.querySelector('#appearanceReset').click();document.querySelector('#searchInput').value=''");
+  // Reload with a private listing. The simulated providers never connect to any real host.
+  await evaluate("document.querySelector('#homeBtn').click()");
+  await evaluate(`(()=>{
+    const original = window.fetch;
+    window.fetch = async (url,options) => {
+      const endpoint = String(url).split("?")[0];
+      if (endpoint === "/api/ssh-config") return Response.json({hosts:[{alias:"Studio",host:"studio.invalid"},{alias:"Archive",host:"archive.invalid"}]});
+      if (endpoint === "/api/connect") return Response.json({sessionId:"fixture",cwd:"/"});
+      if (endpoint === "/api/session/status") return Response.json({connected:true});
+      if (endpoint === "/api/remote/list") return Response.json({path:"/",entries:[]});
+      if (endpoint === "/api/disconnect") return Response.json({ok:true});
+      if (endpoint === "/api/local/list") {
+        const base = ${JSON.stringify(downloads)};
+        const entries = [
+          ["海辺の記録.mp4",5,1,"online"],["素材",4,2],["海辺の記録_編集版.mov",3,3,"resident"],
+          ["夕暮れ.mp4",2,4,"unknown"],["波音.wav",1,5,"pinned"],["テロップ.txt",0,0]
+        ].map(([name,m,a,status],i)=>({name,path:base+${JSON.stringify(path.sep)}+name,type:i===1?"directory":"file",size:1024*(i+1),
+          modifiedAt:m ? new Date(2026,11,m,10,20).toISOString() : null,addedAt:a ? new Date(2026,11,a,12,30).toISOString() : null,
+          ...(status==="pinned" ? {cloud:{state:status,complete:true}} : status ? {providerManaged:true,providerState:status} : {})}));
+        return Response.json({entries,path:base});
+      }
+      return original(url,options);
+    };
+    document.querySelector("#recentRefreshBtn").click();
+  })()`);
+  await wait(()=>evaluate("document.querySelectorAll('#sshList [data-status=未接続]').length===2"),"saved hosts are not live sessions");
+  await evaluate("document.querySelector('#sshList button').click()");
+  await wait(()=>evaluate("document.querySelectorAll('#sshList [data-status=接続済み]').length===1"),"connected host");
+  await evaluate(button+".click()");
+  await wait(()=>evaluate("document.querySelectorAll('#fileRows .cloud-state').length===4"),"cloud statuses");
+  await evaluate("document.querySelector('[data-date-column]').click()");
+  const order = () => evaluate("[...document.querySelectorAll('#fileRows .file-entry')].map(item=>item.title)");
+  const names = ["海辺の記録.mp4","素材","海辺の記録_編集版.mov","夕暮れ.mp4","波音.wav"];
+  assert.deepEqual(await order(),[...names,"テロップ.txt"]);
+  assert.equal(await evaluate("document.querySelector('#folderSort').value"),"modified-desc");
+  await evaluate("document.querySelector('[data-date-column]').click()");
+  assert.deepEqual(await order(),[...names].reverse().concat("テロップ.txt"));
+  await evaluate("const sortControl=document.querySelector('#folderSort');sortControl.value='added-desc';sortControl.dispatchEvent(new Event('change'))");
+  assert.deepEqual(await order(),[...names].reverse().concat("テロップ.txt"));
+  assert.equal(await evaluate("document.querySelector('[data-date-column]').firstChild.nodeValue"),"追加日");
+  assert(await evaluate("[...document.querySelectorAll('#fileRows .cloud-state')].every(e=>e.title && e.getAttribute('aria-label') && e.getBoundingClientRect().right < e.parentElement.querySelector('.modified').getBoundingClientRect().left)"));
+  assert.equal(await evaluate("document.querySelectorAll('#fileRows .format-glyph[data-kind=video]').length"),3);
+  await call("Input.dispatchMouseEvent",{type:"mouseMoved",x:1,y:1});
+  assert(await evaluate("[...document.querySelectorAll('#fileRows .hover-play')].every(e=>!e.getClientRects().length)"));
+  const point = await evaluate("(()=>{const r=document.querySelector('#fileRows [data-kind=video]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()");
+  await call("Input.dispatchMouseEvent",{type:"mouseMoved",...point});
+  await wait(()=>evaluate("[...document.querySelectorAll('#fileRows .hover-play')].filter(e=>e.getClientRects().length).length===1"),"one play control");
+  assert(await evaluate("[...document.querySelectorAll('#fileRows .hover-play')].every(e=>e.offsetWidth<=24 && e.offsetHeight<=24)"));
+  await call("Input.dispatchMouseEvent",{type:"mouseMoved",x:1,y:1});
+  await evaluate("document.querySelector('[data-date-column]').click()");
+  assert.deepEqual(await order(),[...names,"テロップ.txt"]);
+  assert.equal(await evaluate("document.querySelectorAll('#sshList [data-status=接続済み]').length"),1);
+  await wait(()=>evaluate("fetch('/api/appearance').then(r=>r.json()).then(p=>p.folderSorts?.[0]?.key==='added' && p.folderSorts[0].dir==='asc')"),"remember folder-specific date sort");
+  await evaluate("document.querySelector('#favoriteToggle').click()");
+  await wait(()=>evaluate("!!document.querySelector('.favorite-open')"),"pinned folder in sidebar");
+  await capture("#browser","list-cloud.png");
+  await evaluate("if(document.querySelector('#app').dataset.sidebar!=='open')document.querySelector('#sidebarToggle').click();document.querySelector('#sidebar').scrollTop=0");
+  await delay(400);
+  assert(await evaluate("document.querySelector('#sidebar').getBoundingClientRect().width>=200"));
+  await capture("#browser","cloud-list.png");
+  await capture("#sidebar","sidebar-state.png");
+  await evaluate("document.querySelector('#sshList').scrollIntoView({block:'center'})");
+  await delay(250);
+  await capture("#sidebar","sidebar-ssh.png");
+  await evaluate("document.querySelector('#disconnectBtn').click()");
+  await wait(()=>evaluate("document.querySelectorAll('#sshList [data-status=未接続]').length===2"),"disconnect while browsing local files");
+  assert.deepEqual(await order(),[...names,"テロップ.txt"]);
+  console.log("PASS mixed date order, missing dates last, added date, provider states, video glyphs and connection labels");
 } finally {
   if(socket?.readyState===1){socket.send(JSON.stringify({id:++seq,method:"Browser.close"}));await delay(500);socket.close();}
   if(child.exitCode===null) child.kill();

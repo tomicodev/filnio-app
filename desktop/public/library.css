@@ -1,5 +1,7 @@
 /* The navigation rail, library, and file inspector share both desktop layouts. */
 .sidebar {
+  --rail-connected: #91e8c2;
+  --rail-error: #ffb6a8;
   --rail-selected: #35576a;
   --rail-accent: #a6e1ed;
   --rail-focus: #acf0ff;
@@ -110,7 +112,7 @@
 @container (max-width: 420px) {
   .file-list.list .file-entry { grid-template-columns:28px minmax(0,1fr) 65px 24px; padding-inline:12px; gap:8px; }
   .file-list.list .selection-check { right:12px; }
-  .file-list.list .file-entry .modified, .list-head [data-sort="modified"] {display:none}
+  .file-list.list .file-entry .modified, .list-head [data-date-column] {display:none}
   .list-head {grid-template-columns:minmax(0,1fr) 65px; padding-inline:12px 50px;}
 }
 #folderTabs button { border-radius:6px; color:var(--muted); background:transparent; min-height:30px; }
@@ -196,3 +198,14 @@
     }
   }
 }
+
+#appState { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.sidebar :is(#serverList,#sshList) { grid-template-columns:minmax(0,1fr); }
+.sidebar .side-item[data-connection] > span:last-child {
+  flex:1; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:center;
+}
+.connection-state { font-size:11px; font-weight:500; color:var(--rail-muted); }
+[data-status="接続済み"] .connection-state { color:var(--rail-connected); font-weight:650; }
+[data-status="接続済み"] .connection-state::before { content:"● "; font-size:9px; }
+[data-status="接続中…"] .connection-state { color:var(--rail-accent); }
+[data-status="接続失敗"] .connection-state { color:var(--rail-error); }

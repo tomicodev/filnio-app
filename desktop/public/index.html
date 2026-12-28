@@ -6,9 +6,9 @@
     <meta name="color-scheme" content="light dark" />
     <title>FILNIO</title>
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="stylesheet" href="/styles.css?v=20261228-selection" />
-    <link rel="stylesheet" href="/library.css?v=20261228-selection" />
-    <link rel="stylesheet" href="/favorites.css?v=20261228-selection" />
+    <link rel="stylesheet" href="/styles.css?v=20261228-list" />
+    <link rel="stylesheet" href="/library.css?v=20261228-list" />
+    <link rel="stylesheet" href="/favorites.css?v=20261228-list" />
   </head>
   <body>
     <div class="app" id="app">
@@ -18,7 +18,7 @@
           <img class="brand-icon" src="/filnio-mark.svg" alt="" />
           <div>
             <h1>FILNIO</h1>
-            <p id="appState"></p>
+            <p id="appState" role="status"></p>
           </div>
           <button id="sidebarCloseBtn" class="icon-btn sidebar-close" title="サイドバーを閉じる" aria-label="サイドバーを閉じる"><span class="material-symbols-outlined">close</span></button>
         </header>
@@ -32,8 +32,9 @@
         </section>
 
         <section class="side-section">
-          <div class="side-title network-title">接続先<button id="newConnectionBtn" class="icon-btn" title="接続を追加" aria-label="接続を追加"><span class="material-symbols-outlined">add</span></button></div>
+          <div class="side-title network-title">接続先の一覧<button id="newConnectionBtn" class="icon-btn" title="接続を追加" aria-label="接続を追加"><span class="material-symbols-outlined">add</span></button></div>
           <nav id="serverList" class="side-list"></nav>
+          <div class="side-title ssh-heading">SSH 設定</div>
           <nav id="sshList" class="side-list compact"></nav>
         </section>
 
@@ -109,8 +110,8 @@
           <section id="browser" class="browser">
             <div class="list-head" id="listHead">
               <button type="button" class="head-cell" data-sort="name">名前<span class="sort-arrow material-symbols-outlined"></span></button>
+              <button type="button" class="head-cell" data-date-column title="クリックで昇順・降順、右クリックで日付の種類を変更" data-sort="modified">更新日時<span class="sort-arrow material-symbols-outlined"></span></button>
               <button type="button" class="head-cell" data-sort="size">サイズ<span class="sort-arrow material-symbols-outlined"></span></button>
-              <button type="button" class="head-cell" data-sort="modified">更新日時<span class="sort-arrow material-symbols-outlined"></span></button>
               <button type="button" class="head-cell" data-sort="kind">種類<span class="sort-arrow material-symbols-outlined"></span></button>
             </div>
             <div id="fileRows" class="file-list" tabindex="-1"></div>
@@ -165,6 +166,9 @@
         <label>並べ替え<select id="folderSort" aria-label="並べ替え">
           <option value="name-asc">名前 A → Z</option><option value="name-desc">名前 Z → A</option>
           <option value="modified-desc">更新日時が新しい順</option><option value="modified-asc">更新日時が古い順</option>
+          <option value="added-desc">追加日が新しい順</option><option value="added-asc">追加日が古い順</option>
+          <option value="created-desc">作成日が新しい順</option><option value="created-asc">作成日が古い順</option>
+          <option value="accessed-desc">最終アクセスが新しい順</option><option value="accessed-asc">最終アクセスが古い順</option>
           <option value="size-desc">サイズが大きい順</option><option value="size-asc">サイズが小さい順</option>
           <option value="kind-asc">種類 A → Z</option><option value="kind-desc">種類 Z → A</option>
         </select></label>
@@ -363,7 +367,7 @@
     <div id="dropOverlay" class="drop-overlay hidden"><div class="drop-overlay-card"><span class="material-symbols-outlined">file_download</span><span id="dropOverlayText">ここにドロップして転送</span></div></div>
 
     <div id="toast" role="status"></div>
-    <script src="/favorites.js?v=20261228-selection"></script>
-    <script src="/app.js?v=20261228-selection" type="module"></script>
+    <script src="/favorites.js?v=20261228-list"></script>
+    <script src="/app.js?v=20261228-list" type="module"></script>
   </body>
 </html>

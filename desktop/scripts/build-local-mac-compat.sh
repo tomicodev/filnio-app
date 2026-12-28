@@ -73,7 +73,7 @@ cp package.json package-lock.json app-server.js archives.js media-addon.js \
 cp -R public "$work/desktop/"
 cp -R build/icon.icns build/licenses "$work/desktop/build/"
 cp scripts/build-mac-compat.sh scripts/check-mac-compat-modes.sh \
-  scripts/compat-readme.txt scripts/launch-mac-compat.c \
+  scripts/compat-readme.txt scripts/launch-mac-compat.c scripts/file-metadata.m \
   scripts/start-mac-compat.mjs scripts/test-mac-compat.mjs "$work/desktop/scripts/"
 (
   cd "$work/desktop"

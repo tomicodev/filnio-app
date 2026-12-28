@@ -20,6 +20,46 @@ import { createManagedStorage } from "./managed-storage.js";
 
 const __dirnameFromImport = path.dirname(fileURLToPath(import.meta.url));
 
+// Only inspect directory metadata. Reading file contents can hydrate cloud files.
+async function annotateDirectory(target, entries) {
+  const options = { timeout: 3500, windowsHide: true, maxBuffer: 16 * 1024 * 1024 };
+  if (!entries.length) return;
+  try {
+    if (process.platform === "darwin") {
+      const helper = process.resourcesPath && __dirnameFromImport.endsWith(".asar")
+        ? path.join(process.resourcesPath, "nas", "filnio-metadata")
+        : path.join(__dirnameFromImport, __dirnameFromImport.endsWith("/Contents/Resources/desktop")
+          ? "../../MacOS" : "nas-build", "filnio-metadata");
+      const {stdout} = await promisify(execFile)(helper, [target], options);
+      const metadata = new Map(JSON.parse(stdout).map(([name,added,offline]) => [name,{added,offline}]));
+      for (const entry of entries) {
+        const info = metadata.get(entry.name);
+        if (!info) continue;
+        if (info.added) entry.addedAt = new Date(info.added).toISOString();
+        if (info.offline) {
+          entry.providerManaged = true;
+          entry.providerState = "online";
+        } else if (entry.providerManaged && entry.type === "file") entry.providerState = "resident";
+      }
+    } else if (process.platform === "win32" && entries.some(e => e.providerManaged)) {
+      // An ordinary DriveFS attribute set is not proof of offline availability.
+      const command = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; ' +
+        '$info=[IO.DirectoryInfo]::new($env:FILNIO_LIST_PATH); ' +
+        '$items=foreach($item in $info.EnumerateFileSystemInfos()){[pscustomobject]@{name=$item.Name;flags=[int]$item.Attributes}}; ' +
+        'ConvertTo-Json -InputObject @($items) -Compress';
+      const {stdout} = await promisify(execFile)("powershell.exe", ["-NoProfile","-NonInteractive","-Command",command],
+        {...options, env:{...process.env, FILNIO_LIST_PATH:target}});
+      const attrs = new Map(JSON.parse(stdout.replace(/^\uFEFF/,"")).map(item => [item.name,item.flags]));
+      for (const entry of entries) {
+        const flags = attrs.get(entry.name);
+        if (!entry.providerManaged || !(flags >= 0)) continue;
+        if (flags & (0x1000 | 0x40000 | 0x400000)) entry.providerState = "online";
+        else if (flags & 0x80000) entry.providerState = "keep";
+      }
+    }
+  } catch { /* Unavailable metadata must never block browsing or imply a local copy. */ }
+}
+
 function cookieValue(cookieHeader, name) {
   const cookies = String(cookieHeader || "").split(";").map((part) => part.trim());
   const prefix = `${name}=`;
@@ -1003,8 +1043,13 @@ export function createFILNIOServer({
     return {
       name,
       path: fullPath,
-      providerManaged: process.platform === "darwin" ? fullPath.startsWith(path.join(os.homedir(), "Library", "CloudStorage") + path.sep)
-        : process.platform === "win32" && /google drive/i.test(volumeLabels.get(path.parse(fullPath).root.slice(0,2).toUpperCase()) || ""),
+      providerManaged: process.platform === "darwin" ? ["CloudStorage","Mobile Documents"].some(folder =>
+        fullPath.startsWith(path.join(localHome, "Library", folder) + path.sep))
+        : process.platform === "win32" && (/google drive/i.test(volumeLabels.get(path.parse(fullPath).root.slice(0,2).toUpperCase()) || "") ||
+          [process.env.OneDrive,process.env.OneDriveCommercial,process.env.OneDriveConsumer].some(root =>
+            root && fullPath.toLowerCase().startsWith(path.resolve(root).toLowerCase() + path.sep))),
+      createdAt: stat.birthtimeMs > 0 ? stat.birthtime.toISOString() : null,
+      accessedAt: stat.atimeMs > 0 ? stat.atime.toISOString() : null,
       type: stat.isDirectory() ? "directory" : "file",
       size: stat.isDirectory() ? 0 : stat.size,
       modifiedAt: stat.mtime.toISOString(),
@@ -1736,6 +1781,13 @@ export function createFILNIOServer({
     }
   });
 
+  // Observe only the current transport. Do not touch the idle timeout or probe saved hosts.
+  app.post("/api/session/status", (req, res) => {
+    const session = sessions.get(req.body.sessionId);
+    const connected = Boolean(session && (session.protocol === "sftp" ? session.client.sftp : !session.client.closed));
+    res.json({ connected });
+  });
+
   app.post("/api/disconnect", async (req, res) => {
     const session = requireSession(req, res);
     if (!session) return;
@@ -1788,7 +1840,7 @@ export function createFILNIOServer({
     catch (error) { res.status(500).json({error: error.message}); }
   });
   app.post("/api/favorites", async (req, res) => {
-    const {path: raw, pin} = req.body || {};
+    const {path: raw, pin, moveTo} = req.body || {};
     if (typeof pin !== "boolean" || typeof raw !== "string" || !path.isAbsolute(raw) || raw.includes("\0")) {
       return res.status(400).json({error:"フォルダを指定してください。"});
     }
@@ -1796,8 +1848,12 @@ export function createFILNIOServer({
     const update = favoriteWrites.then(async () => {
       const paths = await readFavorites();
       const exists = paths.findIndex(p => path.relative(p, target) === "");
-      if (pin === (exists >= 0)) return paths;
-      if (pin) {
+      if (moveTo !== undefined) {
+        if (!pin || exists < 0 || !Number.isInteger(moveTo) || moveTo < 0 || moveTo >= paths.length)
+          throw Error("お気に入りの順序を変更できません。");
+        paths.splice(moveTo,0,paths.splice(exists,1)[0]);
+      } else if (pin === (exists >= 0)) return paths;
+      else if (pin) {
         if (!(await fs.stat(target).catch(() => null))?.isDirectory()) throw Error("フォルダを開けません。接続先を確認してください。");
         paths.push(target);
       } else paths.splice(exists, 1);
@@ -1820,17 +1876,38 @@ export function createFILNIOServer({
     try { return JSON.parse(await fs.readFile(appearanceFile,"utf8")); }
     catch (error) { if (error.code === "ENOENT") return {}; throw error; }
   }
+  function folderId(folder) {
+    const value = process.platform === "win32" ? folder.toLowerCase() : folder;
+    return crypto.createHash("sha256").update(value).digest("hex");
+  }
+  async function readSortPreference(target) {
+    const id = folderId(target);
+    try {
+      await savingAppearance;
+      const settings = await readAppearance();
+      return settings.folderSorts?.find(item => item.id === id);
+    } catch { return undefined; }
+  }
   app.get("/api/appearance", async (_req,res) => {
     try { res.json(await readAppearance()); } catch { res.status(500).json({error:"表示設定を読み込めません。"}); }
   });
   app.post("/api/appearance", async (req,res) => {
     const limits = {font:[12,22],row:[36,76],tile:[96,256],sidebarW:[200,400],previewW:[240,480]};
-    const patch = Object.entries(req.body || {});
-    if (!patch.length || patch.some(([k,v]) => !Object.hasOwn(limits,k) || !Number.isInteger(v) || v<limits[k][0] || v>limits[k][1])) {
+    const sort = req.body?.folderSort;
+    if (sort && (typeof sort.path !== "string" || !path.isAbsolute(sort.path) ||
+        !["name","modified","added","created","accessed","size","kind"].includes(sort.key) ||
+        !["asc","desc"].includes(sort.dir))) return res.status(400).json({error:"並べ替えを確認してください。"});
+    const patch = sort ? [] : Object.entries(req.body || {});
+    if ((!patch.length && !sort) || patch.some(([k,v]) => !Object.hasOwn(limits,k) || !Number.isInteger(v) || v<limits[k][0] || v>limits[k][1])) {
       return res.status(400).json({error:"表示サイズが範囲外です。"});
     }
     const saving = savingAppearance.then(async () => {
       const updated = {...await readAppearance(),...Object.fromEntries(patch)};
+      if (sort) {
+        const id = folderId(localTarget(sort.path));
+        const rest = (updated.folderSorts || []).filter(row=>row.id !== id).slice(0,99);
+        updated.folderSorts = [{id,key:sort.key,dir:sort.dir},...rest];
+      }
       await fs.mkdir(path.dirname(appearanceFile),{recursive:true});
       const temp = appearanceFile + "." + crypto.randomUUID();
       try { await fs.writeFile(temp,JSON.stringify(updated),{flag:"wx",mode:0o600}); await fs.rename(temp,appearanceFile); }
@@ -1898,9 +1975,11 @@ export function createFILNIOServer({
       const names = await fs.readdir(target);
       const entries = await Promise.allSettled(names.map((name) => localEntry(target, name)));
       const resolvedEntries = entries.filter((item) => item.status === "fulfilled").map((item) => item.value);
+      await annotateDirectory(target, resolvedEntries);
       res.json({
         path: target,
         parent: localParent(target),
+        sortPreference: await readSortPreference(target),
         entries: await managedStorage.annotate(target, resolvedEntries)
       });
     } catch (error) {

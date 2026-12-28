@@ -1,6 +1,6 @@
 {
   "name": "filnio",
-  "version": "0.6.3",
+  "version": "0.6.4-rc.1",
   "description": "FILNIO desktop file manager for local and remote places.",
   "author": "local",
   "private": true,

@@ -48,7 +48,7 @@ cp package.json package-lock.json main.js server.js app-server.js archives.js fi
   media-addon.js managed-storage.js managed-storage.ps1 macos-storage.js "$work/desktop/"
 cp -R build public "$work/desktop/"
 mkdir "$work/desktop/scripts" "$work/storage-engine/macos"
-cp scripts/check-mac-storage.sh "$work/desktop/scripts/"
+cp scripts/file-metadata.m scripts/check-mac-storage.sh "$work/desktop/scripts/"
 cp ../storage-engine/COPYING.rclone ../storage-engine/main_darwin.go \
   ../storage-engine/rclone-v1.76.0-filnio.patch "$work/storage-engine/"
 cp ../storage-engine/macos/build.py ../storage-engine/macos/mount.m "$work/storage-engine/macos/"
@@ -91,7 +91,7 @@ test -x "$app/Contents/MacOS/FILNIO"
 codesign --verify --deep --strict "$app"
 lipo "$app/Contents/MacOS/FILNIO" -verify_arch "$(uname -m)"
 # electron-builder signs the nested Mach-O files again at packaging time.
-for tool in filnio-engine filnio-mount; do
+for tool in filnio-engine filnio-mount filnio-metadata; do
   exe="$app/Contents/Resources/nas/$tool"
   test -x "$exe" && test ! -L "$exe" || fail "Missing executable $tool"
   lipo "$exe" -verify_arch "$(uname -m)"

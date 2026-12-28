@@ -40,7 +40,9 @@ def build(work):
     subprocess.run(["lipo","-create",work / "arm64",work / "amd64","-output",out / "filnio-engine"],check=True)
     subprocess.run(["clang","-fobjc-arc","-mmacosx-version-min=13.0","-arch","arm64","-arch","x86_64",
                     "-framework","Foundation","-framework","NetFS",here / "mount.m","-o",out / "filnio-mount"],check=True)
-    for name in ("filnio-engine","filnio-mount"):
+    subprocess.run(["clang","-fobjc-arc","-mmacosx-version-min=13.0","-arch","arm64","-arch","x86_64",
+                    "-framework","Foundation",out.parent / "scripts/file-metadata.m","-o",out / "filnio-metadata"],check=True)
+    for name in ("filnio-engine","filnio-mount","filnio-metadata"):
         (out / name).chmod(0o755)
         subprocess.run(["codesign","--force","-s","-",out / name],check=True)
     (out / "COPYING.rclone").write_bytes((here.parent / "COPYING.rclone").read_bytes())

@@ -93,6 +93,13 @@ function openWindow() {
   return creatingWindow;
 }
 
+ipcMain.handle("filnio-pick-folders", async event => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame ||
+      !apiServer || new URL(event.senderFrame.url).origin !== apiServer.url) return [];
+  const choice = await dialog.showOpenDialog(mainWindow,{title:"お気に入りに追加",properties:["openDirectory","multiSelections"]});
+  return choice.canceled ? [] : choice.filePaths;
+});
+
 ipcMain.handle("filnio-file-thumbnail", async (event, file) => {
   if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame ||
       !apiServer || new URL(event.senderFrame.url).origin !== apiServer.url ||

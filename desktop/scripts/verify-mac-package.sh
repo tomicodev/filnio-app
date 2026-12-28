@@ -33,12 +33,12 @@ if [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" != "$version" 
 fi
 # A valid checksum alone also accepts an unrelated or stale disk image.
 for item in Info.plist MacOS/FILNIO Resources/app.asar \
-  Resources/nas/filnio-engine Resources/nas/filnio-mount \
+  Resources/nas/filnio-engine Resources/nas/filnio-mount Resources/nas/filnio-metadata \
   Resources/nas/COPYING.rclone Resources/nas/ThirdPartyNotices.txt; do
   test -s "$app/Contents/$item"
   cmp "$staged/Contents/$item" "$app/Contents/$item"
 done
-for item in MacOS/FILNIO Resources/nas/filnio-engine Resources/nas/filnio-mount; do
+for item in MacOS/FILNIO Resources/nas/filnio-engine Resources/nas/filnio-mount Resources/nas/filnio-metadata; do
   exe="$app/Contents/$item"
   test -x "$exe"
   lipo "$exe" -verify_arch arm64 x86_64

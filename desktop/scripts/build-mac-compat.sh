@@ -63,8 +63,9 @@ plutil -lint "$app/Contents/Info.plist"
 xcrun clang -Wall -Werror -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 -Os scripts/launch-mac-compat.c -o "$bin/FILNIO"
 lipo -create "$runtime/arm64/bin/node" "$runtime/x64/bin/node" -output "$bin/node"
 # clang inherits the build host's umask. Set both modes before signing.
-chmod 755 "$bin/FILNIO" "$bin/node"
-for tool in "$bin/node" "$bin/FILNIO"; do
+xcrun clang -Wall -Werror -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 -Os -fobjc-arc -framework Foundation scripts/file-metadata.m -o "$bin/filnio-metadata"
+chmod 755 "$bin/FILNIO" "$bin/node" "$bin/filnio-metadata"
+for tool in "$bin/node" "$bin/FILNIO" "$bin/filnio-metadata"; do
   lipo "$tool" -verify_arch x86_64 arm64
   for cpu in arm64 x86_64; do
     floor=$(xcrun vtool -arch "$cpu" -show-build "$tool" | awk '/minos/ {print $2}')
@@ -72,6 +73,7 @@ for tool in "$bin/node" "$bin/FILNIO"; do
     test "$floor" = 11.0 || test "$floor" = 11.0.0
   done
 done
+codesign --force --sign - "$bin/filnio-metadata"
 codesign --force --sign - "$bin/node"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"

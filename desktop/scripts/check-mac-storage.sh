@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-for exe in nas-build/filnio-engine nas-build/filnio-mount; do
+for exe in nas-build/filnio-engine nas-build/filnio-mount nas-build/filnio-metadata; do
   if [ ! -f "$exe" ] || [ ! -x "$exe" ]; then
     echo "A Universal executable is required at $exe" >&2
     exit 1

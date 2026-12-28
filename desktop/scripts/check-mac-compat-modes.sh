@@ -1,7 +1,7 @@
 #!/bin/sh
 # Running as the build user cannot detect missing group/other execute bits.
 set -eu
-for name in FILNIO node; do
+for name in FILNIO node filnio-metadata; do
   tool="$1/Contents/MacOS/$name"
   if [ ! -f "$tool" ] || [ -L "$tool" ]; then
     echo "Expected a regular binary at $tool" >&2

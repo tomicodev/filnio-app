@@ -115,9 +115,9 @@ async function checkStaticUi(html) {
     "miniPlayer"
   ];
   for (const id of requiredIds) assert(html.includes(`id="${id}"`), `missing #${id}`);
-  assert(/styles\.css\?v=20261228-selection/.test(html), "stylesheet cache version is stale");
-  assert(/app\.js\?v=20261228-selection/.test(html), "script cache version is stale");
-  assert(["favorites.css", "favorites.js"].every(name => html.includes(name+"?v=20261228-selection")), "favorites assets are stale");
+  assert(/styles\.css\?v=20261228-list/.test(html), "stylesheet cache version is stale");
+  assert(/app\.js\?v=20261228-list/.test(html), "script cache version is stale");
+  assert(["favorites.css", "favorites.js"].every(name => html.includes(name+"?v=20261228-list")), "favorites assets are stale");
 
   // Offline: no font CDN, fonts bundled and served locally.
   assert(!/googleapis|gstatic/.test(html), "index.html must not load fonts from a CDN");
@@ -133,9 +133,9 @@ async function checkStaticUi(html) {
   assert(css.includes("object-fit: contain"), "media thumbnails must preserve aspect ratio");
   assert(css.includes(".app.sidebar-collapsed .sidebar") && css.includes("width: 0"), "closed desktop sidebar must not leave a visible gutter");
   assert(css.includes("position: sticky") && css.includes(".sidebar-close"), "sidebar close button must stay visible");
-  assert(css.includes(".thumb.video-placeholder"), "video placeholder style is missing");
+  assert(!css.includes(".thumb.video-placeholder") && css.includes(".thumb:hover .hover-play"), "play control must be limited to a hovered thumbnail");
   assert(css.includes(".workspace") && css.includes(".preview-pane"), "Windows desktop workspace preview pane is missing");
-  assert(js.includes("video-placeholder"), "video placeholder render path is missing");
+  assert(!js.includes("video-placeholder") && js.includes("thumb.prepend(fileGlyph(entry))"), "failed thumbnails need a normal file glyph");
   assert(js.includes("dataset.sidebar") && !js.includes("sidebar.style.setProperty(\"transform\""), "sidebar state must be class-driven, not inline-transform driven");
   assert(js.includes("addNetworkPlace"), "SMB/UNC network place workflow is missing");
   assert(js.includes("サーバーへ接続") && js.includes("connectToSshHost"), "SSH/SFTP must remain a first-class desktop action");
@@ -424,10 +424,10 @@ async function main() {
   try {
     const html = await fetchText(server.url);
     await checkStaticUi(html);
-    await fetchText(`${server.url}/styles.css?v=20261228-selection`);
-    await fetchText(`${server.url}/app.js?v=20261228-selection`);
-    await fetchText(`${server.url}/library.css?v=20261228-selection`);
-    for (const name of ["favorites.js","favorites.css"]) await fetchText(server.url+"/"+name+"?v=20261228-selection");
+    await fetchText(`${server.url}/styles.css?v=20261228-list`);
+    await fetchText(`${server.url}/app.js?v=20261228-list`);
+    await fetchText(`${server.url}/library.css?v=20261228-list`);
+    for (const name of ["favorites.js","favorites.css"]) await fetchText(server.url+"/"+name+"?v=20261228-list");
     const fontResp = await fetch(`${server.url}/fonts/material-symbols-outlined.woff2`);
     assert(fontResp.ok, "bundled icon font must be served over HTTP");
     assert((fontResp.headers.get("content-type") || "").includes("font/woff2"), "icon font must be served as font/woff2");

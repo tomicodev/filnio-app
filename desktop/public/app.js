@@ -24,8 +24,8 @@ const state = {
   textDialogResolve: null,
   theme: localStorage.getItem("filnio.theme") || "system",
   viewMode: localStorage.getItem("filnio.viewMode") || "list",
-  sort: localStorage.getItem("filnio.sort") || "name",
-  sortDir: localStorage.getItem("filnio.sortDir") || "asc",
+  sort: "name",
+  sortDir: "asc",
   query: "",
   typeFilter: "all",
   media: {
@@ -271,7 +271,7 @@ function icon(name) {
 }
 
 function fileExt(entry) {
-  if (!entry?.name) return "";
+  if (!entry?.name || entry.type === "directory") return "";
   return entry.name.includes(".") ? entry.name.split(".").pop().toLowerCase() : "";
 }
 
@@ -352,7 +352,7 @@ function formatBytes(value) {
 }
 
 function formatDate(value) {
-  if (!value) return "";
+  if (!value || !Number.isFinite(Date.parse(value))) return "—";
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 }
 
@@ -362,19 +362,36 @@ function kindFor(entry) {
   return ext ? `${ext.toUpperCase()} ファイル` : "ファイル";
 }
 
+const dateLabels = {modified:"更新日時", added:"追加日", created:"作成日", accessed:"最終アクセス"};
+
+function effectiveSort() {
+  const key = state.sort;
+  if (dateLabels[key] && key !== "modified" && !state.current.entries.some(e => e[key+"At"])) return "modified";
+  return key;
+}
+
 function sortEntries(entries) {
+  const sort = effectiveSort();
   const dir = state.sortDir === "desc" ? -1 : 1;
-  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
-  const sorted = [...entries];
-  sorted.sort((a, b) => {
-    if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
+  const collator = new Intl.Collator(undefined,{sensitivity:"base",numeric:true});
+  const values = new Map();
+  for (const e of entries) {
+    if (dateLabels[sort]) values.set(e, Date.parse(e[sort+"At"]));
+    if (sort === "size") values.set(e, e.type === "directory" ? NaN : e.size);
+  }
+  return [...entries].sort((a,b) => {
     let cmp = 0;
-    if (state.sort === "size") cmp = (a.size || 0) - (b.size || 0);
-    else if (state.sort === "modified") cmp = new Date(a.modifiedAt || 0) - new Date(b.modifiedAt || 0);
-    else if (state.sort === "kind") cmp = kindFor(a).localeCompare(kindFor(b));
-    return (cmp || byName(a, b)) * dir;
+    if (values.size) {
+      const x = values.get(a), y = values.get(b);
+      // Missing dates and folders without a size go last in both directions.
+      if (Number.isFinite(x) !== Number.isFinite(y)) return Number.isFinite(x) ? -1 : 1;
+      cmp = x - y;
+    } else {
+      if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
+      if (sort === "kind") cmp = collator.compare(kindFor(a),kindFor(b));
+    }
+    return (cmp || collator.compare(a.name,b.name)) * dir;
   });
-  return sorted;
 }
 
 function visibleEntries() {
@@ -405,7 +422,12 @@ function resetSearch() {
 function syncFileCommands() {
   $("#searchClearBtn").classList.toggle("hidden", !state.query);
   $("#resetFiltersBtn").classList.toggle("hidden", !state.query && state.typeFilter === "all");
-  $("#folderSort").value = state.sort + "-" + state.sortDir;
+  const select = $("#folderSort");
+  for (const option of select.options) {
+    const key = option.value.split("-")[0];
+    option.disabled = Boolean(dateLabels[key] && key !== "modified" && !state.current.entries.some(e => e[key+"At"]));
+  }
+  select.value = effectiveSort() + "-" + state.sortDir;
 }
 
 function captureView() {
@@ -567,7 +589,6 @@ function setHome(options = {}) {
   nodes.viewSubtitle.textContent = "";
   nodes.pathInput.value = "";
   nodes.breadcrumb.textContent = "";
-  nodes.appState.textContent = state.sessionId ? `${state.remoteLabel} 接続中` : "";
   updateChrome();
   renderHome();
 }
@@ -602,7 +623,6 @@ function updateChrome() {
   nodes.viewSubtitle.textContent = state.current.path;
   nodes.pathInput.value = state.current.path;
   renderBreadcrumb();
-  nodes.appState.textContent = state.sessionId ? `${state.remoteLabel} 接続中` : "";
   nodes.disconnectBtn.disabled = !state.sessionId;
   nodes.fileRows.className = `file-list ${state.viewMode}`;
   nodes.browser.classList.toggle("grid-mode", state.viewMode === "grid");
@@ -612,12 +632,7 @@ function updateChrome() {
   nodes.locationList.querySelectorAll(".side-item").forEach((button) => {
     button.classList.toggle("active", button.dataset.side === state.current.side && button.dataset.path === state.current.path);
   });
-  for (const button of document.querySelectorAll("#serverList .side-item, #sshList .side-item")) {
-    const active = button.dataset.path
-      ? state.current.side === "local" && button.dataset.path === state.current.path
-      : state.current.side === "remote" && button.dataset.label === state.remoteLabel;
-    button.classList.toggle("active", active);
-  }
+  renderConnectionState();
   updateNavButtons();
   renderPreviewPane();
 }
@@ -854,6 +869,7 @@ function homeCard(item) {
 }
 
 function renderRows() {
+  renderSortHeader();
   syncFileCommands();
   const entries = visibleEntries();
   nodes.fileRows.replaceChildren();
@@ -1070,6 +1086,8 @@ function renderPreviewPane() {
     previewStat("種類", kindFor(entry)),
     previewStat("サイズ", entry.type === "directory" ? "—" : formatBytes(entry.size)),
     previewStat("更新日時", formatDate(entry.modifiedAt)),
+    ...(entry.addedAt ? [previewStat("追加日",formatDate(entry.addedAt))] : []),
+    ...(storageDescription(entry) ? [previewStat("保存状態",storageDescription(entry))] : []),
     previewStat("場所", entry.path),
     previewStat("権限", entry.permissions || "-")
   );
@@ -1435,6 +1453,36 @@ function setupDragAndDrop() {
     target = null;
     nodes.dropOverlay.classList.add("hidden");
   };
+  // Dropping onto Favorites stores paths only. Never route these drops to copy/move.
+  const favorites = $("#favoriteList");
+  const folders = () => state.dragItems?.filter(item => item.side === "local" && item.type === "directory") || [];
+  const dropOver = event => {
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    clear();
+    const allowed = folders().length > 0 || (osFilesDragged(event) && window.filnioFiles?.pathForFile);
+    favorites.classList.toggle("pin-target",Boolean(allowed));
+    event.dataTransfer.dropEffect = allowed ? "copy" : "none";
+  };
+  favorites.addEventListener("dragenter",dropOver);
+  favorites.addEventListener("dragover",dropOver);
+  const unhighlight = () => favorites.classList.remove("pin-target");
+  favorites.addEventListener("dragleave",event => { if (!favorites.contains(event.relatedTarget)) unhighlight(); });
+  window.addEventListener("dragend",unhighlight);
+  window.addEventListener("blur",unhighlight);
+  favorites.addEventListener("drop",event => {
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    clear();
+    unhighlight();
+    const paths = state.dragItems ? folders().map(e=>e.path)
+      : Array.from(event.dataTransfer.files).map(file=>window.filnioFiles?.pathForFile(file)).filter(Boolean);
+    state.dragItems = null;
+    if (paths.length) void window.filnioFavorites.pinFolders(paths);
+    else toast("フォルダを指定してください");
+  });
   const over = event => {
     if (!osFilesDragged(event)) return;
     event.preventDefault();
@@ -1537,7 +1585,6 @@ function renderEntry(entry) {
     img.addEventListener("error", () => {
       img.remove();
       thumb.prepend(fileGlyph(entry));
-      thumb.classList.add("video-placeholder");
     });
     setLazyMediaSource(img, thumbnailUrl(entry));
     thumb.append(img);
@@ -1547,9 +1594,6 @@ function renderEntry(entry) {
       badge.textContent = "RAW";
       thumb.append(badge);
     }
-  } else if (isVideo(entry)) {
-    thumb.append(fileGlyph(entry));
-    thumb.classList.add("video-placeholder");
   } else {
     thumb.append(fileGlyph(entry));
   }
@@ -1567,23 +1611,15 @@ function renderEntry(entry) {
   const name = document.createElement("span");
   name.className = "name";
   name.textContent = entry.name;
-  if (entry.cloud) {
-    const badge=document.createElement('small');
-    badge.className='cloud-state';
-    badge.dataset.state=entry.cloud.state;
-    badge.textContent=cloudLabel(entry.cloud.state);
-    badge.title=entry.cloud.error || (entry.type === "directory" ? cloudLabel(entry.cloud.state) : formatBytes(entry.cloud.cachedBytes) + " / " + formatBytes(entry.size));
-    name.append(badge);
-  }
   const size = document.createElement("span");
   size.className = "meta size";
   size.textContent = entry.type === "directory" ? "—" : formatBytes(entry.size);
   const modified = document.createElement("span");
   modified.className = "meta modified";
-  modified.textContent = formatDate(entry.modifiedAt);
+  modified.textContent = formatDate(entry[nodes.listHead.querySelector("[data-date-column]").dataset.sort+"At"]);
   const kind = document.createElement("span");
   kind.className = "meta kind";
-  kind.textContent = kindFor(entry);
+  kind.textContent = kind.title = kindFor(entry);
   const badge = document.createElement("span");
   badge.className = "grid-badge";
   badge.textContent = entry.type === "directory" ? "" : formatBytes(entry.size);
@@ -1592,7 +1628,9 @@ function renderEntry(entry) {
   check.textContent = "check";
   check.setAttribute("aria-hidden","true");
 
-  button.append(thumb, name, size, modified, kind, badge, check);
+  button.append(thumb, name, modified, size, kind, badge, check);
+  const indicator = storageIndicator(entry);
+  if (indicator) button.append(indicator);
   if (entry.type === "directory") {
     button.addEventListener("auxclick", event => {
       if (event.button === 1) { event.preventDefault(); openFolderTab(entry); }
@@ -1751,6 +1789,11 @@ async function loadPane(path, options = {}) {
       title: options.title || titleFromPath(payload.path),
       entries: payload.entries || []
     };
+    if (changed && !options.view) {
+      state.sort = payload.sortPreference?.key || "name";
+      state.sortDir = payload.sortPreference?.dir || "asc";
+      renderSortHeader();
+    }
     if (!options.skipRecent) {
       recordRecentPlace({
         side,
@@ -2815,6 +2858,8 @@ function showInfoSheet(items) {
       infoRow("種類", kindFor(entry)),
       infoRow("サイズ", entry.type === "directory" ? "—" : formatBytes(entry.size)),
       infoRow("更新日時", formatDate(entry.modifiedAt)),
+      ...["added","created","accessed"].filter(k=>entry[k+"At"]).map(k=>infoRow(dateLabels[k],formatDate(entry[k+"At"]))),
+      ...(storageDescription(entry) ? [infoRow("保存状態", storageDescription(entry))] : []),
       infoRow("場所", entry.path),
       infoRow("権限", entry.permissions || "-")
     );
@@ -2935,7 +2980,7 @@ async function connectToSavedServer(server) {
     return;
   }
   const ok = await connectWithBody({ serverId: server.id }, server.name);
-  if (!ok) {
+  if (ok === false) {
     openCredentialPrompt(server, "接続できませんでした。保存済みの資格情報が古い可能性があります。入力し直してください。");
   }
 }
@@ -2943,9 +2988,10 @@ async function connectToSavedServer(server) {
 /** ssh config のホスト。IdentityFileがあればそのまま繋がるので、失敗時だけ促す。 */
 async function connectToSshHost(host) {
   const ok = await connectWithBody({ configHost: host.alias }, host.alias);
-  if (ok) return;
+  if (ok !== false) return;
   openCredentialPrompt({
     name: host.alias,
+    configHost: host.alias,
     protocol: "sftp",
     host: host.host,
     port: host.port || 22,
@@ -2975,15 +3021,97 @@ async function connectVerified(body) {
   }
 }
 
-async function connectWithBody(body, title = "") {
+let pendingConnection = null;
+let failedConnection = "";
+let sessionUncertain = false;
+function connectionKey(target) {
+  if (target?.serverId) return "server/" + target.serverId;
+  if (target?.configHost) return "ssh/" + target.configHost;
+  return "";
+}
+function renderConnectionState() {
+  const current = connectionKey(state.remoteConnection);
+  const pending = connectionKey(pendingConnection);
+  const summary = state.sessionId ? (sessionUncertain ? "状態未確認" : "接続済み") + " · " + state.remoteLabel
+    : pendingConnection ? "接続中…" : "サーバー未接続";
+  nodes.appState.textContent = nodes.appState.title = summary;
+  nodes.disconnectBtn.disabled = !state.sessionId;
+  for (const button of document.querySelectorAll("#serverList .side-item, #sshList .side-item")) {
+    const key = button.dataset.connection;
+    const connected = Boolean(key && key === current && state.sessionId);
+    const selected = button.dataset.path
+      ? state.current.side === "local" && button.dataset.path === state.current.path
+      : state.current.side === "remote" && connected;
+    button.classList.toggle("active", selected);
+    if (!key) continue;
+    const status = connected ? (sessionUncertain ? "未確認" : "接続済み") :
+      key === pending ? "接続中…" : key === failedConnection ? "接続失敗" : "未接続";
+    button.dataset.status = status;
+    button.querySelector(".connection-state").textContent = status;
+  }
+}
+
+function clearConnection() {
+  state.sessionId = "";
+  state.remoteLabel = "";
+  state.remoteConnection = null;
+  sessionUncertain = false;
+  if (state.current.side === "remote") setHome({skipHistory:true});
+  else renderConnectionState();
+}
+async function checkConnection() {
+  const id = state.sessionId;
+  if (!id || document.hidden) return;
+  try {
+    const {connected} = await sessionRequest("session/status",id);
+    if (id !== state.sessionId) return;
+    if (!connected) {
+      clearConnection();
+      toast("サーバーとの接続が切れました",true);
+      return;
+    }
+    if (!sessionUncertain) return;
+    sessionUncertain = false;
+  } catch {
+    if (id !== state.sessionId) return;
+    sessionUncertain = true;
+  }
+  renderConnectionState();
+}
+setInterval(checkConnection,5000);
+window.addEventListener("focus",checkConnection);
+function sessionRequest(action,sessionId) {
+  return api("/api/"+action,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionId})});
+}
+function openServer(target,connect) {
+  if (state.sessionId && connectionKey(target) === connectionKey(state.remoteConnection)) {
+    return loadPane(state.remoteConnection.cwd,{side:"remote",title:state.remoteLabel});
+  }
+  return connect();
+}
+async function connectWithBody(body, title = "", target = body) {
+  if (pendingConnection) { toast("接続処理中です"); return null; }
+  if (state.sessionId && [...state.transfers.values()].some(job => ["queued","running"].includes(job.status))) {
+    toast("転送が終わってから接続を切り替えてください"); return null;
+  }
+  pendingConnection = target;
+  failedConnection = "";
+  renderConnectionState();
+  const previous = state.sessionId;
   try {
     toast("接続中...");
     const payload = await connectVerified(body);
+    if (previous && previous === state.sessionId) {
+      void sessionRequest("disconnect",previous).catch(()=>{});
+      if (state.current.side === "remote") setHome({skipHistory:true});
+    }
+    sessionUncertain = false;
     state.sessionId = payload.sessionId;
     state.remoteLabel = title || body.name || payload.label;
     state.remoteConnection = {
-      serverId: body.serverId || "",
-      configHost: body.configHost || "",
+      serverId: target.serverId || "",
+      configHost: target.configHost || "",
+      cwd: payload.cwd || "/",
       name: title || body.name || payload.label
     };
     nodes.connectDialog.close();
@@ -2991,23 +3119,24 @@ async function connectWithBody(body, title = "") {
     toast("接続しました");
     return true;
   } catch (error) {
+    failedConnection = connectionKey(target);
     toast(error.message, true);
     return false;
+  } finally {
+    pendingConnection = null;
+    renderConnectionState();
   }
 }
 
 async function disconnect() {
-  if (!state.sessionId) return;
-  await api("/api/disconnect", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sessionId: state.sessionId })
-  }).catch(() => {});
-  state.sessionId = "";
-  state.remoteLabel = "";
-  state.remoteConnection = null;
-  toast("切断しました");
-  setHome({ skipHistory: true });
+  const id = state.sessionId;
+  if (!id) return;
+  try {
+    await sessionRequest("disconnect",id);
+    if (id !== state.sessionId) return;
+    clearConnection();
+    toast("切断しました");
+  } catch { await checkConnection(); }
 }
 
 function setViewMode(mode) {
@@ -3018,19 +3147,20 @@ function setViewMode(mode) {
 }
 
 // Explorer-style defaults: name/kind ascending, size/modified descending.
-const SORT_DEFAULT_DIR = { name: "asc", kind: "asc", size: "desc", modified: "desc" };
+const SORT_DEFAULT_DIR = { name: "asc", kind: "asc", size: "desc", modified: "desc", added: "desc", created: "desc", accessed: "desc" };
 
 function setSort(sort, dir) {
   state.sort = sort;
   state.sortDir = dir || SORT_DEFAULT_DIR[sort] || "asc";
-  localStorage.setItem("filnio.sort", state.sort);
-  localStorage.setItem("filnio.sortDir", state.sortDir);
+  if (state.current.side === "local" && state.current.path) {
+    void saveSizes({folderSort:{path:state.current.path,key:state.sort,dir:state.sortDir}});
+  }
   renderSortHeader();
   renderRows();
 }
 
 function toggleSortColumn(column) {
-  if (state.sort === column) {
+  if (effectiveSort() === column) {
     setSort(column, state.sortDir === "asc" ? "desc" : "asc");
   } else {
     setSort(column);
@@ -3038,8 +3168,13 @@ function toggleSortColumn(column) {
 }
 
 function renderSortHeader() {
+  const sort = effectiveSort();
+  const date = nodes.listHead.querySelector("[data-date-column]");
+  date.dataset.sort = dateLabels[sort] ? sort : "modified";
+  date.firstChild.nodeValue = dateLabels[date.dataset.sort];
   nodes.listHead.querySelectorAll(".head-cell").forEach((cell) => {
-    const active = cell.dataset.sort === state.sort;
+    const active = cell.dataset.sort === sort;
+    cell.setAttribute("aria-label",cell.firstChild.nodeValue + (active ? (state.sortDir === "desc" ? " 降順" : " 昇順") : ""));
     cell.classList.toggle("active", active);
     cell.querySelector(".sort-arrow").textContent = active
       ? (state.sortDir === "desc" ? "arrow_downward" : "arrow_upward")
@@ -3057,6 +3192,11 @@ function sideButton({ iconName, label, detail, onClick, className = "", dataset 
   text.innerHTML = `<strong></strong><small></small>`;
   text.querySelector("strong").textContent = label;
   text.querySelector("small").textContent = detail || "";
+  if (dataset.connection) {
+    const badge = document.createElement("span");
+    badge.className = "connection-state";
+    text.append(badge);
+  }
   button.append(text);
   for (const [key, value] of Object.entries(dataset)) button.dataset[key] = value;
   button.addEventListener("click", onClick);
@@ -3108,17 +3248,20 @@ function renderServers() {
     iconName: server.protocol === "ftp" || server.protocol === "ftps" ? "cloud_sync" : "dns",
     label: server.name,
     detail: `${server.source === "lifeos" ? "LifeOS / " : ""}${String(server.protocol || "sftp").toUpperCase()} ${server.username}@${server.host}:${server.port}`,
-    dataset: { label: server.name },
-    onClick: () => connectToSavedServer(server)
+    dataset: { connection: connectionKey({serverId:server.id}) },
+    onClick: () => openServer({serverId:server.id},()=>connectToSavedServer(server))
   }));
+  nodes.serverList.querySelectorAll("[data-connection]").forEach(row=>row.remove());
   nodes.serverList.append(...savedRemoteButtons);
+  $(".ssh-heading").hidden = !state.sshHosts.length;
   nodes.sshList.replaceChildren(...state.sshHosts.map((host) => sideButton({
     iconName: "terminal",
     label: host.alias,
     detail: `${host.username || "user"}@${host.host}:${host.port || 22}`,
-    dataset: { label: host.alias },
-    onClick: () => connectToSshHost(host)
+    dataset: { connection:connectionKey({configHost:host.alias}) },
+    onClick: () => openServer({configHost:host.alias},()=>connectToSshHost(host))
   })));
+  renderConnectionState();
 }
 
 function syncProtocolFields() {
@@ -3217,6 +3360,11 @@ function wire() {
   nodes.listHead.querySelectorAll(".head-cell").forEach((cell) => {
     cell.addEventListener("click", () => toggleSortColumn(cell.dataset.sort));
   });
+  nodes.listHead.querySelector("[data-date-column]").addEventListener("contextmenu",event=>{
+    event.preventDefault();
+    $("#appearancePanel").showPopover();
+    $("#folderSort").focus();
+  });
   renderSortHeader();
   $("#helpCloseBtn").addEventListener("click", () => nodes.helpDialog.close());
   bindDialogBackdropClose(nodes.helpDialog);
@@ -3292,7 +3440,10 @@ function wire() {
     event.preventDefault();
     const body = Object.fromEntries(new FormData(nodes.connectForm).entries());
     const target = credentialTarget;
-    const ok = await connectWithBody(body);
+    const same = target && body.host === target.host && body.protocol === (target.protocol || "sftp")
+      && Number(body.port) === Number(target.port || (body.protocol === "sftp" ? 22 : 21))
+      && body.username === target.username;
+    const ok = await connectWithBody(body, "",same ? {serverId:target.id,configHost:target.configHost} : {});
     if (!ok) return;
     // 繋がってから保存する。誤ったパスワードを保存して次回も失敗する、を避ける。
     if (nodes.rememberCredentialsToggle.checked && (body.password || body.privateKey)) {
@@ -3552,6 +3703,41 @@ setSidebar(window.matchMedia("(min-width: 1181px)").matches);
 syncProtocolFields();
 loadBootstrap().catch((error) => toast(error.message, true));
 
+function storageDescription(entry) {
+  const cloud = entry.cloud;
+  if (!cloud) return entry.providerManaged ? ({
+    online:"開くときにダウンロード", resident:"端末にダウンロード済み", keep:"端末に保持する設定"
+  }[entry.providerState] || "クラウド管理・端末の保存状態は未確認") : "";
+  const detail = cloud.error || (entry.type === "file" && Number.isFinite(cloud.cachedBytes)
+    ? formatBytes(cloud.cachedBytes) + " / " + formatBytes(entry.size) : "");
+  return [cloudLabel(cloud.state),detail].filter(Boolean).join(" · ");
+}
+
+function storageIndicator(entry) {
+  const label = storageDescription(entry);
+  if (!label) return null;
+  const status = entry.cloud?.state || entry.providerState || "unknown";
+  const badge = document.createElement("span");
+  badge.className = "cloud-state";
+  badge.dataset.state = status;
+  badge.title = label;
+  badge.setAttribute("role","img");
+  badge.setAttribute("aria-label",label);
+  const cloud = "M6 17a4.5 4.5 0 0 1-.7-8.94A7 7 0 0 1 18.65 9 4 4 0 0 1 18 17";
+  const mark = {
+    online:"M12 11v10m-4-4 4 4 4-4", partial:"M12 11v10m-4-4 4 4 4-4",
+    resident:"M8 14l3 3 5-6",local:"M8 14l3 3 5-6",
+    fetching:"M8 14h8m-3-3 3 3-3 3",syncing:"M12 21V11m-4 4 4-4 4 4",
+    conflict:"M12 10v4m0 3v.2",error:"M12 10v4m0 3v.2",
+    unknown:"M6 17h12",folder:"M6 17h12"
+  };
+  const d = status === "pinned" || status === "keep"
+    ? "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6"
+    : cloud + (mark[status] || mark.unknown);
+  badge.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+d+'"/></svg>';
+  return badge;
+}
+
 function cloudLabel(value) {
   return {folder:'必要時に取得',online:'オンラインのみ',partial:'一部取得済み',local:'取得済み・自動整理',pinned:'常にこの端末に保持',fetching:'保持用に取得中',syncing:'NASへ保存待ち',error:'同期を確認',unknown:'状態未確認',conflict:'ファイル名の競合'}[value] || '状態未確認';
 }
@@ -3591,6 +3777,32 @@ $('#macNasConnect').onclick = async event => {
   } catch (error) { toast(error.message,true); }
   finally { button.disabled = false; }
 };
+let providerRefreshBusy = false;
+async function refreshProviderFiles() {
+  if (providerRefreshBusy || document.hidden || state.current.side !== "local" ||
+      !state.current.entries.some(e=>e.providerManaged && !e.cloud)) return;
+  const current = state.current;
+  if (current.entries.length > 2000 && document.hasFocus() === false) return;
+  providerRefreshBusy = true;
+  try {
+    const payload = await api("/api/local/list?" + new URLSearchParams({path:current.path}));
+    if (state.current !== current || state.openingFolder) return;
+    const updates = new Map(payload.entries.map(e=>[e.path,e]));
+    const rows = new Map(Array.from(nodes.fileRows.querySelectorAll(".file-entry"),row=>[row.dataset.key,row]));
+    for (const entry of current.entries) {
+      const next = updates.get(entry.path);
+      if (!next || entry.cloud || entry.providerState === next.providerState) continue;
+      entry.providerState = next.providerState;
+      const row = rows.get(entryKey(entry));
+      if (row) row.querySelector(".cloud-state")?.replaceWith(storageIndicator(entry));
+      if (state.selected.has(entryKey(entry))) renderPreviewPane();
+    }
+  } catch { /* Keep the current view when the provider is unavailable. */ }
+  finally { providerRefreshBusy = false; }
+}
+window.addEventListener("focus",refreshProviderFiles);
+setInterval(refreshProviderFiles,15000);
+
 let managedRefreshBusy=false;
 async function refreshManagedStorage() {
   if(managedRefreshBusy)return;

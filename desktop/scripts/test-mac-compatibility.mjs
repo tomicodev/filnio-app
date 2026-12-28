@@ -16,7 +16,7 @@ function fixture() {
   };
 }
 
-test("check both compatibility executables even when the owner can run them", {skip:process.platform !== "darwin"}, t => {
+test("check all compatibility executables even when the owner can run them", {skip:process.platform !== "darwin"}, t => {
   const root = mkdtempSync(join(tmpdir(), "filnio-modes-"));
   t.after(() => rmSync(root, {recursive:true, force:true}));
   const app = join(root, "FILNIO Compat.app");
@@ -24,7 +24,7 @@ test("check both compatibility executables even when the owner can run them", {s
   mkdirSync(bin, {recursive:true});
   const script = fileURLToPath(new URL("./check-mac-compat-modes.sh", import.meta.url));
   const check = () => spawnSync("/bin/sh", [script, app], {encoding:"utf8"});
-  const files = [join(bin, "FILNIO"), join(bin, "node")];
+  const files = [join(bin, "FILNIO"), join(bin, "node"), join(bin, "filnio-metadata")];
   for (const file of files) {
     writeFileSync(file, "fixture");
     chmodSync(file, 0o755);

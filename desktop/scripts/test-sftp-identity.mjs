@@ -45,7 +45,10 @@ try {
   for (const approval of [first.data.challenge, undefined]) {
     const session = await connect(approval);
     assert.equal(session.status, 200, session.data.error);
+    const status = () => request("/api/session/status", {sessionId:session.data.sessionId});
+    assert.equal((await status()).data.connected,true);
     await request("/api/disconnect", { sessionId:session.data.sessionId });
+    assert.equal((await status()).data.connected,false);
   }
   await new Promise(resolve => target.server.close(resolve));
   target = await fixture(port);

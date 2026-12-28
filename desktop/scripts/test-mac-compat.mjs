@@ -55,7 +55,7 @@ try {
     assert(html.includes('id="compatStop"') && html.includes('src="/app.js'));
     assert(html.includes('id="rememberCredentialsToggle" disabled') && html.includes('id="saveServerBtn" disabled'));
     assert(html.includes('id="compatCredentials"') && html.includes('id="settingsTokenInput" disabled'));
-    assert(html.includes('src="/favorites.js?v=20261228-selection"'));
+    assert(html.includes('src="/favorites.js?v=20261228-list"'));
     assert(!html.includes(one.cookie.split("=")[1]));
   }
   assert.equal((await one.auth("/app.js")).status, 200);
